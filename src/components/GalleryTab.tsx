@@ -57,9 +57,14 @@ export function GalleryTab({ refreshSignal, onSendToUpscaler }: GalleryTabProps)
 
   const filtered = items.filter((item) => {
     if (filter === 'photo') return item.kind === 'upscale-photo'
-    if (filter === 'video') return item.kind === 'upscale-video'
+    if (filter === 'video')
+      return item.kind === 'upscale-video' || item.kind === 'generated-video'
     if (filter === 'generated')
-      return item.kind === 'generated-image' || item.kind === 'generated-svg'
+      return (
+        item.kind === 'generated-image' ||
+        item.kind === 'generated-svg' ||
+        item.kind === 'generated-video'
+      )
     return true
   })
 
@@ -134,7 +139,7 @@ export function GalleryTab({ refreshSignal, onSendToUpscaler }: GalleryTabProps)
               className="flex flex-col overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-900/70"
             >
               <div className="aspect-video bg-zinc-950 checkerboard-bg overflow-hidden">
-                {item.kind === 'upscale-video' ? (
+                {item.kind === 'upscale-video' || item.kind === 'generated-video' ? (
                   <YouTubeVideoPlayer
                     src={item.objectUrl}
                     qualityBadge={item.height ? `${item.height}p HD` : undefined}
@@ -160,7 +165,7 @@ export function GalleryTab({ refreshSignal, onSendToUpscaler }: GalleryTabProps)
                 </div>
 
                 <div className="flex items-center gap-1.5 pt-1">
-                  {item.kind !== 'upscale-video' && (
+                  {item.kind !== 'upscale-video' && item.kind !== 'generated-video' && (
                     <button
                       type="button"
                       onClick={() => onSendToUpscaler(item.blob, item.title)}

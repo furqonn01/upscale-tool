@@ -139,6 +139,15 @@ export function App() {
         <div className={activeTab === 'generate' ? 'block' : 'hidden'}>
           <GeneratorTab
             activeProfile={activeProfile}
+            profiles={profiles}
+            onSelectProfile={(id) => handleSaveProfiles(profiles, id, tokenScope)}
+            onUpdateProfile={(updated) =>
+              handleSaveProfiles(
+                profiles.map((p) => (p.id === updated.id ? updated : p)),
+                activeProfile.id,
+                tokenScope
+              )
+            }
             onOpenSettings={() => setSettingsOpen(true)}
             onSendToUpscaler={handleSendToUpscaler}
             onGalleryUpdated={() => setGalleryRefresh((n) => n + 1)}

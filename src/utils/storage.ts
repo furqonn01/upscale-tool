@@ -1,11 +1,25 @@
-import type { ApiProfile, GalleryItem, TokenStorageScope } from '../types'
+import type { ApiModelInfo, ApiProfile, GalleryItem, TokenStorageScope } from '../types'
 
 const PROFILES_KEY = 'hd_studio_api_profiles_v1'
 const ACTIVE_PROFILE_KEY = 'hd_studio_active_profile_v1'
 const TOKEN_SCOPE_KEY = 'hd_studio_token_scope_v1'
 const SESSION_KEYS_KEY = 'hd_studio_session_keys_v1'
+const MODEL_CACHE_KEY = 'hd_studio_model_cache_v1'
+const MODEL_CACHE_TTL_MS = 15 * 60 * 1000
 
 export const DEFAULT_PROFILES: ApiProfile[] = [
+  {
+    id: 'agnes-ai',
+    name: 'Agnes AI (API Hub)',
+    kind: 'agnes',
+    baseUrl: 'https://apihub.agnes-ai.com/v1',
+    apiKey: '',
+    textModel: 'agnes-3.0-flash',
+    imageModel: 'agnes-image-2.1-flash',
+    videoModel: 'agnes-video-2.5',
+    imageEndpointMode: 'images-api',
+    textEndpointMode: 'chat-completions',
+  },
   {
     id: '9router-local',
     name: '9Router (Gateway Lokal)',
@@ -14,17 +28,21 @@ export const DEFAULT_PROFILES: ApiProfile[] = [
     apiKey: '',
     textModel: 'agnes-3.5',
     imageModel: 'dall-e-3',
+    videoModel: '',
     imageEndpointMode: 'auto',
+    textEndpointMode: 'chat-completions',
   },
   {
-    id: 'agnes-custom',
-    name: 'Agnes 3.5 / OpenAI-Compatible',
+    id: 'openai-custom',
+    name: 'OpenAI-Compatible (Custom)',
     kind: 'openai-compatible',
     baseUrl: 'https://api.openai.com/v1',
     apiKey: '',
-    textModel: 'agnes-3.5',
+    textModel: 'gpt-4o-mini',
     imageModel: 'gpt-image-1',
+    videoModel: '',
     imageEndpointMode: 'auto',
+    textEndpointMode: 'chat-completions',
   },
   {
     id: 'gemini-native',
@@ -34,9 +52,36 @@ export const DEFAULT_PROFILES: ApiProfile[] = [
     apiKey: '',
     textModel: 'gemini-2.5-flash',
     imageModel: 'gemini-2.0-flash-preview-image-generation',
+    videoModel: '',
     imageEndpointMode: 'gemini-native',
+    textEndpointMode: 'chat-completions',
   },
 ]
+
+function normalizeLoadedProfile(p: ApiProfile): ApiProfile {
+  const isLegacyUntouchedAgnes =
+    p.id === 'agnes-custom' &&
+    !p.apiKey.trim() &&
+    p.baseUrl.replace(/\/+$/, '') === 'https://api.openai.com/v1'
+
+  if (isLegacyUntouchedAgnes) {
+    return {
+      ...DEFAULT_PROFILES[0],
+    }
+  }
+
+  const isAgnesUrl = /agnes-ai\.com/i.test(p.baseUrl)
+  const kind = p.kind === 'openai-compatible' && isAgnesUrl ? 'agnes' : p.kind
+
+  return {
+    ...p,
+    kind,
+    videoModel: p.videoModel ?? (kind === 'agnes' ? 'agnes-video-2.5' : ''),
+    textEndpointMode: p.textEndpointMode ?? 'chat-completions',
+    imageEndpointMode:
+      kind === 'agnes' && p.imageEndpointMode === 'auto' ? 'images-api' : p.imageEndpointMode,
+  }
+}
 
 function loadSessionKeys(): Record<string, string> {
   try {
@@ -76,23 +121,32 @@ export function loadApiProfiles(): {
       }
     }
     const sessionKeys = tokenScope === 'session' ? loadSessionKeys() : null
-    const hydratedProfiles =
+    const hydratedProfiles = (
       sessionKeys === null
         ? parsed
         : parsed.map((p) => ({
             ...p,
             apiKey: typeof sessionKeys[p.id] === 'string' ? sessionKeys[p.id] : '',
           }))
+    ).map(normalizeLoadedProfile)
+
+    const hasAgnes = hydratedProfiles.some(
+      (p) => p.id === 'agnes-ai' || p.kind === 'agnes' || /agnes-ai\.com/i.test(p.baseUrl)
+    )
+    const finalProfiles = hasAgnes
+      ? hydratedProfiles
+      : [DEFAULT_PROFILES[0], ...hydratedProfiles]
+
     // Guarantee no leftover apiKey remains in localStorage when session-only mode is active.
     if (tokenScope === 'session' && parsed.some((p) => p.apiKey)) {
-      const sanitized = parsed.map((p) => ({ ...p, apiKey: '' }))
+      const sanitized = finalProfiles.map((p) => ({ ...p, apiKey: '' }))
       localStorage.setItem(PROFILES_KEY, JSON.stringify(sanitized))
     }
     const activeId =
-      activeRaw && hydratedProfiles.some((p) => p.id === activeRaw)
+      activeRaw && finalProfiles.some((p) => p.id === activeRaw)
         ? activeRaw
-        : hydratedProfiles[0].id
-    return { profiles: hydratedProfiles, activeId, tokenScope }
+        : finalProfiles[0].id
+    return { profiles: finalProfiles, activeId, tokenScope }
   } catch {
     return { profiles: DEFAULT_PROFILES, activeId: DEFAULT_PROFILES[0].id, tokenScope: 'local' }
   }
@@ -131,6 +185,68 @@ export function clearStoredApiTokens(): void {
     }
   } catch {
     // Ignore storage parse failures while clearing tokens.
+  }
+}
+
+interface StoredModelCacheEntry {
+  models: ApiModelInfo[]
+  fetchedAt: number
+}
+
+function readModelCacheMap(): Record<string, StoredModelCacheEntry> {
+  try {
+    const raw = localStorage.getItem(MODEL_CACHE_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== 'object') return {}
+    return parsed as Record<string, StoredModelCacheEntry>
+  } catch {
+    return {}
+  }
+}
+
+export function loadCachedModels(
+  cacheKey: string
+): { models: ApiModelInfo[]; fetchedAt: number } | null {
+  const map = readModelCacheMap()
+  const entry = map[cacheKey]
+  if (!entry || !Array.isArray(entry.models) || typeof entry.fetchedAt !== 'number') {
+    return null
+  }
+  if (Date.now() - entry.fetchedAt > MODEL_CACHE_TTL_MS) {
+    return null
+  }
+  return entry
+}
+
+export function saveCachedModels(cacheKey: string, models: ApiModelInfo[]): void {
+  try {
+    const map = readModelCacheMap()
+    const now = Date.now()
+    // Evict expired entries while writing
+    for (const key of Object.keys(map)) {
+      if (now - (map[key]?.fetchedAt || 0) > MODEL_CACHE_TTL_MS) {
+        delete map[key]
+      }
+    }
+    map[cacheKey] = { models, fetchedAt: now }
+    localStorage.setItem(MODEL_CACHE_KEY, JSON.stringify(map))
+  } catch {
+    // Ignore localStorage quota errors
+  }
+}
+
+export function clearCachedModels(cacheKey?: string): void {
+  try {
+    if (!cacheKey) {
+      localStorage.removeItem(MODEL_CACHE_KEY)
+      return
+    }
+    const map = readModelCacheMap()
+    delete map[cacheKey]
+    localStorage.setItem(MODEL_CACHE_KEY, JSON.stringify(map))
+  } catch {
+    // Ignore storage errors
   }
 }
 

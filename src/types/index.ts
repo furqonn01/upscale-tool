@@ -66,7 +66,17 @@ export interface VideoUpscaleOptions {
 
 export type TokenStorageScope = 'local' | 'session'
 
-export type ApiProviderKind = '9router' | 'openai-compatible' | 'gemini'
+export type ApiProviderKind = 'agnes' | '9router' | 'openai-compatible' | 'gemini'
+
+export type AgnesTextEndpoint = 'chat-completions' | 'responses' | 'messages'
+export type ModelCategory = 'image' | 'video' | 'text' | 'decision' | 'other'
+
+export interface ApiModelInfo {
+  id: string
+  category: ModelCategory
+  ownedBy?: string
+  isFallback?: boolean
+}
 
 export interface ApiProfile {
   id: string
@@ -74,14 +84,16 @@ export interface ApiProfile {
   kind: ApiProviderKind
   baseUrl: string
   apiKey: string
-  textModel: string // For non-vision LLM (Agnes 3.5, 9Router combo, Gemini text)
+  textModel: string // For non-vision LLM (Agnes 3.0/3.5, 9Router combo, Gemini text)
   imageModel: string // For image generation (or multimodal image model)
+  videoModel?: string // For video generation (Agnes video-2.5, etc.)
   imageEndpointMode: 'auto' | 'images-api' | 'chat-multimodal' | 'gemini-native'
+  textEndpointMode?: AgnesTextEndpoint
 }
 
 export interface GalleryItem {
   id: string
-  kind: 'upscale-photo' | 'upscale-video' | 'generated-image' | 'generated-svg'
+  kind: 'upscale-photo' | 'upscale-video' | 'generated-image' | 'generated-svg' | 'generated-video'
   title: string
   createdAt: number
   mimeType: string

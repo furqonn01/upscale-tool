@@ -51,14 +51,26 @@ function attachLocalProxyMiddleware(middlewares: Connect.Server): void {
 
       if (!payload.url || !/^https?:\/\//i.test(payload.url)) {
         res.statusCode = 400
+        res.setHeader('X-Proxy-Used', 'vite-local')
         res.end('Invalid proxy target URL')
         return
       }
 
+      const method = (payload.method || 'GET').toUpperCase()
+      const forwardedHeaders: Record<string, string> = {}
+      if (payload.headers) {
+        const blocked = new Set(['host', 'content-length', 'origin', 'referer', 'connection'])
+        for (const [key, val] of Object.entries(payload.headers)) {
+          if (!blocked.has(key.toLowerCase()) && typeof val === 'string') {
+            forwardedHeaders[key] = val
+          }
+        }
+      }
+
       const upstream = await fetch(payload.url, {
-        method: payload.method || 'GET',
-        headers: payload.headers,
-        body: payload.body,
+        method,
+        headers: forwardedHeaders,
+        body: method === 'GET' || method === 'HEAD' ? undefined : payload.body,
       })
 
       res.statusCode = upstream.status
@@ -71,6 +83,7 @@ function attachLocalProxyMiddleware(middlewares: Connect.Server): void {
     } catch (err) {
       res.statusCode = 502
       res.setHeader('Content-Type', 'application/json')
+      res.setHeader('X-Proxy-Used', 'vite-local')
       res.end(
         JSON.stringify({
           error: err instanceof Error ? err.message : 'Local proxy request failed',
