@@ -5,14 +5,16 @@ import {
   BrainCircuit,
   Download,
   ExternalLink,
+  FileUp,
   Film,
   KeyRound,
   Loader2,
   PenTool,
   RefreshCw,
-  Search,
+  SlidersHorizontal,
   Sparkles,
   Square,
+  Trash2,
   Wand2,
 } from 'lucide-react'
 import {
@@ -27,43 +29,73 @@ import {
   isAgnesProvider,
   runDecisionWithSys1,
   svgMarkupToPngBlob,
+  upscaleImageWithProfile,
 } from '../engines/apiClient'
-import type { ApiModelInfo, ApiProfile, ModelCategory } from '../types'
+import type {
+  ApiModelInfo,
+  ApiProfile,
+  ByokUpscalePreset,
+  ByokUpscaleResolution,
+  ModelCategory,
+  TokenStorageScope,
+} from '../types'
+import { formatBytes } from '../utils/device'
 import { saveGalleryItem } from '../utils/storage'
+import { BeforeAfterSlider } from './BeforeAfterSlider'
+import { ByokApiSettingsPanel } from './ByokApiSettingsPanel'
 import { YouTubeVideoPlayer } from './YouTubeVideoPlayer'
 
 interface GeneratorTabProps {
   activeProfile: ApiProfile
   profiles: ApiProfile[]
-  onSelectProfile: (id: string) => void
-  onUpdateProfile: (updated: ApiProfile) => void
-  onOpenSettings: () => void
+  tokenScope: TokenStorageScope
+  incomingByokImage: { blob: Blob; title: string; nonce: number } | null
+  onSaveProfiles: (
+    profiles: ApiProfile[],
+    activeId: string,
+    tokenScope: TokenStorageScope
+  ) => void
   onSendToUpscaler: (blob: Blob, title: string) => void
   onGalleryUpdated: () => void
 }
 
-type GenMode = 'image-api' | 'video-api' | 'svg-nonvision' | 'decision-sys1'
+type StudioSubTab = 'generate' | 'upscale' | 'sys1' | 'settings'
+type GenerateKind = 'image' | 'video' | 'svg'
 
 interface GeneratedCard {
   id: string
-  kind: 'image' | 'video' | 'decision'
+  kind: 'image' | 'video'
   blob: Blob | null
   url?: string
   remoteUrl?: string
   svgMarkup?: string
   title: string
   modeLabel: string
-  decisionAnswers?: Record<string, unknown>
-  decisionRaw?: unknown
 }
 
-const STYLE_CHIPS = [
-  'Photorealistic 8K Cinematic',
-  'Anime Key Visual',
-  '3D Pixar / Unreal Render',
-  'Minimalist Vector Illustration',
-  'Cyberpunk Neon Photography',
-  'Watercolor Painting',
+interface Sys1ResultCard {
+  id: string
+  title: string
+  model: string
+  answers: Record<string, unknown>
+  raw: unknown
+}
+
+const STYLE_OPTIONS = [
+  { value: '', label: 'Sesuai Prompt (Bebas)' },
+  { value: 'Photorealistic 8K Cinematic', label: 'Photorealistic 8K' },
+  { value: 'Anime Key Visual', label: 'Anime Key Visual' },
+  { value: '3D Pixar / Unreal Render', label: '3D Render' },
+  { value: 'Minimalist Vector Illustration', label: 'Minimalist Vector' },
+  { value: 'Cyberpunk Neon Photography', label: 'Cyberpunk Neon' },
+  { value: 'Watercolor Painting', label: 'Watercolor' },
+]
+
+const UPSCALE_PRESETS: Array<{ id: ByokUpscalePreset; label: string; desc: string }> = [
+  { id: 'hd-general', label: 'HD Tajam', desc: 'Restorasi umum & anti-blur' },
+  { id: 'portrait', label: 'Wajah / Portrait', desc: 'Detail kulit, mata & rambut' },
+  { id: 'anime', label: 'Anime / Ilustrasi', desc: 'Garis bersih & warna tajam' },
+  { id: 'text-product', label: 'Teks / Produk', desc: 'Tulisan & detail produk jelas' },
 ]
 
 const DEFAULT_SYS1_QUESTIONS = JSON.stringify(
@@ -86,43 +118,86 @@ const DEFAULT_SYS1_QUESTIONS = JSON.stringify(
   2
 )
 
-function targetCategoryForMode(mode: GenMode): ModelCategory {
-  if (mode === 'image-api') return 'image'
-  if (mode === 'video-api') return 'video'
-  if (mode === 'decision-sys1') return 'decision'
-  return 'text'
+function readImageDimensions(blob: Blob): Promise<{ w: number; h: number }> {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(blob)
+    const img = new Image()
+    img.onload = () => {
+      resolve({ w: img.naturalWidth || img.width, h: img.naturalHeight || img.height })
+      URL.revokeObjectURL(url)
+    }
+    img.onerror = () => {
+      resolve({ w: 0, h: 0 })
+      URL.revokeObjectURL(url)
+    }
+    img.src = url
+  })
 }
 
 export function GeneratorTab({
   activeProfile,
   profiles,
-  onSelectProfile,
-  onUpdateProfile,
-  onOpenSettings,
+  tokenScope,
+  incomingByokImage,
+  onSaveProfiles,
   onSendToUpscaler,
   onGalleryUpdated,
 }: GeneratorTabProps) {
-  const [genMode, setGenMode] = useState<GenMode>('image-api')
-  const [rawIdea, setRawIdea] = useState('')
+  const [studioTab, setStudioTab] = useState<StudioSubTab>('generate')
+  const [genKind, setGenKind] = useState<GenerateKind>('image')
+
+  // Simplified single prompt state
   const [prompt, setPrompt] = useState('')
   const [negativePrompt, setNegativePrompt] = useState(
     'blurry, lowres, jpeg artifacts, watermark, bad anatomy'
   )
-  const [stylePreset, setStylePreset] = useState(STYLE_CHIPS[0])
+  const [stylePreset, setStylePreset] = useState('')
   const [size, setSize] = useState<'1024x1024' | '1024x1792' | '1792x1024'>('1024x1024')
   const [batchCount, setBatchCount] = useState<1 | 2 | 4>(1)
 
-  // Video options (Agnes POST /v1/videos + GET /agnesapi)
+  // Video options
+  const [videoMode, setVideoMode] = useState<'text' | 'keyframe' | 'reference'>('text')
+  const [videoFirstFrame, setVideoFirstFrame] = useState<File | null>(null)
+  const [videoLastFrame, setVideoLastFrame] = useState<File | null>(null)
+  const [videoRefImages, setVideoRefImages] = useState<File[]>([])
   const [videoSeconds, setVideoSeconds] = useState<'5' | '10'>('5')
   const [videoAspect, setVideoAspect] = useState<'16:9' | '9:16' | '1:1'>('16:9')
   const [videoResolution, setVideoResolution] = useState<'720P' | '1080P'>('720P')
 
-  // Decision Sys1 options (Agnes POST /v1/systemone)
+  // Generate execution state
+  const [enhancing, setEnhancing] = useState(false)
+  const [generating, setGenerating] = useState(false)
+  const [statusMsg, setStatusMsg] = useState<string | null>(null)
+  const [progressPct, setProgressPct] = useState<number | null>(null)
+  const [genError, setGenError] = useState<string | null>(null)
+  const [results, setResults] = useState<GeneratedCard[]>([])
+
+  // BYOK Upscale state
+  const upscaleFileRef = useRef<HTMLInputElement>(null)
+  const [upscaleSourceBlob, setUpscaleSourceBlob] = useState<Blob | null>(null)
+  const [upscaleSourceName, setUpscaleSourceName] = useState('gambar')
+  const [upscaleBeforeUrl, setUpscaleBeforeUrl] = useState<string | null>(null)
+  const [upscaleSourceDims, setUpscaleSourceDims] = useState<{ w: number; h: number } | null>(null)
+  const [upscaleAfterBlob, setUpscaleAfterBlob] = useState<Blob | null>(null)
+  const [upscaleAfterUrl, setUpscaleAfterUrl] = useState<string | null>(null)
+  const [upscaleAfterRemoteUrl, setUpscaleAfterRemoteUrl] = useState<string | null>(null)
+  const [upscaleAfterDims, setUpscaleAfterDims] = useState<{ w: number; h: number } | null>(null)
+  const [upscalePreset, setUpscalePreset] = useState<ByokUpscalePreset>('hd-general')
+  const [upscaleResolution, setUpscaleResolution] = useState<ByokUpscaleResolution>('2K')
+  const [upscaleInstruction, setUpscaleInstruction] = useState('')
+  const [upscaling, setUpscaling] = useState(false)
+  const [upscaleError, setUpscaleError] = useState<string | null>(null)
+  const [upscaleUsedMode, setUpscaleUsedMode] = useState<string | null>(null)
+
+  // Sys1 Decision state
   const [decisionModel, setDecisionModel] = useState('agnes-sys1-1.0')
   const [sys1State, setSys1State] = useState('')
   const [sys1QuestionsJson, setSys1QuestionsJson] = useState(DEFAULT_SYS1_QUESTIONS)
+  const [sys1Running, setSys1Running] = useState(false)
+  const [sys1Error, setSys1Error] = useState<string | null>(null)
+  const [sys1Results, setSys1Results] = useState<Sys1ResultCard[]>([])
 
-  // Model Loader API state
+  // Model loader state
   const [availableModels, setAvailableModels] = useState<ApiModelInfo[]>(() => {
     const cached = getCachedProviderModels(activeProfile)
     if (cached && cached.length > 0) return cached
@@ -130,30 +205,49 @@ export function GeneratorTab({
   })
   const [modelsLoading, setModelsLoading] = useState(false)
   const [modelSourceNote, setModelSourceNote] = useState<string>('')
-  const [modelSearch, setModelSearch] = useState('')
-
-  const [enhancing, setEnhancing] = useState(false)
-  const [generating, setGenerating] = useState(false)
-  const [statusMsg, setStatusMsg] = useState<string | null>(null)
-  const [progressPct, setProgressPct] = useState<number | null>(null)
-  const [errorMsg, setErrorMsg] = useState<string | null>(null)
-  const [results, setResults] = useState<GeneratedCard[]>([])
 
   const resultsRef = useRef<GeneratedCard[]>([])
+  const upscaleUrlsRef = useRef<{ before: string | null; after: string | null }>({
+    before: null,
+    after: null,
+  })
   const activeAbortRef = useRef<AbortController | null>(null)
+  const upscaleAbortRef = useRef<AbortController | null>(null)
 
   useEffect(() => {
     resultsRef.current = results
   }, [results])
 
   useEffect(() => {
+    upscaleUrlsRef.current = { before: upscaleBeforeUrl, after: upscaleAfterUrl }
+  }, [upscaleBeforeUrl, upscaleAfterUrl])
+
+  useEffect(() => {
     return () => {
       activeAbortRef.current?.abort()
+      upscaleAbortRef.current?.abort()
       for (const r of resultsRef.current) {
         if (r.url?.startsWith('blob:')) URL.revokeObjectURL(r.url)
       }
+      if (upscaleUrlsRef.current.before?.startsWith('blob:')) {
+        URL.revokeObjectURL(upscaleUrlsRef.current.before)
+      }
+      if (upscaleUrlsRef.current.after?.startsWith('blob:')) {
+        URL.revokeObjectURL(upscaleUrlsRef.current.after)
+      }
     }
   }, [])
+
+  const updateActiveProfile = useCallback(
+    (updated: ApiProfile) => {
+      onSaveProfiles(
+        profiles.map((p) => (p.id === updated.id ? updated : p)),
+        activeProfile.id,
+        tokenScope
+      )
+    },
+    [profiles, activeProfile.id, tokenScope, onSaveProfiles]
+  )
 
   const loadModels = useCallback(
     async (forceRefresh = false, signal?: AbortSignal) => {
@@ -166,14 +260,12 @@ export function GeneratorTab({
         if (signal?.aborted) return
         setAvailableModels(agnes ? AGNES_FALLBACK_MODELS : [])
         setModelSourceNote(
-          agnes ? 'Preset Agnes AI (isi API Key untuk load model live)' : 'Isi API Key untuk load model'
+          agnes ? `Preset Agnes (${AGNES_FALLBACK_MODELS.length})` : 'Belum ada key'
         )
         return
       }
 
-      if (forceRefresh) {
-        setModelsLoading(true)
-      }
+      if (forceRefresh) setModelsLoading(true)
       try {
         const res = await fetchProviderModels(activeProfile, {
           forceRefresh,
@@ -186,23 +278,19 @@ export function GeneratorTab({
           res.usedFallback
             ? `Preset Agnes (${res.models.length})`
             : res.fromCache
-              ? `Cache (${res.models.length} model)`
-              : `Live API (${res.models.length} model)`
+              ? `Cache (${res.models.length})`
+              : `Live (${res.models.length})`
         )
-      } catch (err) {
+      } catch {
         if (signal?.aborted) return
         if (agnes) {
           setAvailableModels(AGNES_FALLBACK_MODELS)
-          setModelSourceNote('Preset Agnes AI (gagal load live)')
+          setModelSourceNote(`Preset Agnes (${AGNES_FALLBACK_MODELS.length})`)
         } else {
-          setModelSourceNote(
-            err instanceof Error ? err.message.slice(0, 80) : 'Gagal load model'
-          )
+          setModelSourceNote('Gagal load model')
         }
       } finally {
-        if (!signal?.aborted) {
-          setModelsLoading(false)
-        }
+        if (!signal?.aborted) setModelsLoading(false)
       }
     },
     [activeProfile]
@@ -219,183 +307,155 @@ export function GeneratorTab({
     }
   }, [loadModels])
 
-  const activeModelValue = useMemo(() => {
-    if (genMode === 'image-api') return activeProfile.imageModel
-    if (genMode === 'video-api') return activeProfile.videoModel || 'agnes-video-2.5'
-    if (genMode === 'decision-sys1') return decisionModel
-    return activeProfile.textModel
-  }, [genMode, activeProfile, decisionModel])
+  const loadSourceForByokUpscale = useCallback(async (blob: Blob, title: string) => {
+    const nextBeforeUrl = URL.createObjectURL(blob)
+    const dims = await readImageDimensions(blob)
+    setUpscaleBeforeUrl((prev) => {
+      if (prev?.startsWith('blob:')) URL.revokeObjectURL(prev)
+      return nextBeforeUrl
+    })
+    setUpscaleAfterUrl((prev) => {
+      if (prev?.startsWith('blob:')) URL.revokeObjectURL(prev)
+      return null
+    })
+    setUpscaleSourceBlob(blob)
+    setUpscaleSourceName(title || 'foto')
+    setUpscaleSourceDims(dims.w > 0 ? dims : null)
+    setUpscaleAfterBlob(null)
+    setUpscaleAfterRemoteUrl(null)
+    setUpscaleAfterDims(null)
+    setUpscaleUsedMode(null)
+    setUpscaleError(null)
+  }, [])
 
-  const setActiveModelValue = (nextModel: string) => {
-    if (genMode === 'image-api') {
-      onUpdateProfile({ ...activeProfile, imageModel: nextModel })
-    } else if (genMode === 'video-api') {
-      onUpdateProfile({ ...activeProfile, videoModel: nextModel })
-    } else if (genMode === 'decision-sys1') {
-      setDecisionModel(nextModel)
-    } else {
-      onUpdateProfile({ ...activeProfile, textModel: nextModel })
-    }
+  useEffect(() => {
+    if (!incomingByokImage) return
+    const timer = setTimeout(() => {
+      setStudioTab('upscale')
+      void loadSourceForByokUpscale(incomingByokImage.blob, incomingByokImage.title)
+    }, 0)
+    return () => clearTimeout(timer)
+  }, [incomingByokImage, loadSourceForByokUpscale])
+
+  const needsApiKey = !activeProfile.apiKey.trim() && activeProfile.kind !== '9router'
+
+  const activeGenModelValue = useMemo(() => {
+    if (genKind === 'image') return activeProfile.imageModel
+    if (genKind === 'video') return activeProfile.videoModel || 'agnes-video-2.5'
+    return activeProfile.textModel
+  }, [genKind, activeProfile])
+
+  const setActiveGenModelValue = (nextModel: string) => {
+    if (genKind === 'image') updateActiveProfile({ ...activeProfile, imageModel: nextModel })
+    else if (genKind === 'video') updateActiveProfile({ ...activeProfile, videoModel: nextModel })
+    else updateActiveProfile({ ...activeProfile, textModel: nextModel })
   }
 
-  const orderedModelsForMode = useMemo(() => {
-    const targetCat = targetCategoryForMode(genMode)
-    const q = modelSearch.trim().toLowerCase()
-    const filtered = availableModels.filter((m) =>
-      q ? m.id.toLowerCase().includes(q) : true
-    )
-    const primary = filtered.filter((m) => m.category === targetCat)
-    const secondary = filtered.filter((m) => m.category !== targetCat)
-    return { primary, secondary }
-  }, [availableModels, genMode, modelSearch])
+  const expectedGenCategory: ModelCategory =
+    genKind === 'image' ? 'image' : genKind === 'video' ? 'video' : 'text'
 
-  const activeModelCategory = useMemo(
-    () => categorizeModel(activeModelValue),
-    [activeModelValue]
+  const groupedGenModels = useMemo(() => {
+    return {
+      primary: availableModels.filter((m) => m.category === expectedGenCategory),
+      secondary: availableModels.filter((m) => m.category !== expectedGenCategory),
+    }
+  }, [availableModels, expectedGenCategory])
+
+  const imageModelsOnly = useMemo(
+    () => ({
+      primary: availableModels.filter((m) => m.category === 'image'),
+      secondary: availableModels.filter((m) => m.category !== 'image'),
+    }),
+    [availableModels]
   )
 
-  const expectedCategory = targetCategoryForMode(genMode)
-  const hasModeMismatch =
-    Boolean(activeModelValue.trim()) &&
-    ((genMode === 'image-api' &&
-      (activeModelCategory === 'video' || activeModelCategory === 'decision')) ||
-      (genMode === 'video-api' &&
-        (activeModelCategory === 'image' || activeModelCategory === 'decision')) ||
-      (genMode === 'decision-sys1' && activeModelCategory !== 'decision'))
+  const activeModelCategory = useMemo(
+    () => categorizeModel(activeGenModelValue),
+    [activeGenModelValue]
+  )
 
-  const targetEndpointBadge = useMemo(() => {
-    if (genMode === 'image-api') {
+  const hasGenMismatch =
+    Boolean(activeGenModelValue.trim()) &&
+    ((genKind === 'image' &&
+      (activeModelCategory === 'video' || activeModelCategory === 'decision')) ||
+      (genKind === 'video' &&
+        (activeModelCategory === 'image' || activeModelCategory === 'decision')))
+
+  const activeGenEndpoint = useMemo(() => {
+    if (genKind === 'image') {
       if (activeProfile.kind === 'gemini' || activeProfile.imageEndpointMode === 'gemini-native') {
-        return 'POST /v1beta/models/...:generateContent'
+        return 'POST :generateContent'
       }
       if (activeProfile.imageEndpointMode === 'chat-multimodal') {
         return 'POST /v1/chat/completions'
       }
       return 'POST /v1/images/generations'
     }
-    if (genMode === 'video-api') {
-      return 'POST /v1/videos + GET /agnesapi'
-    }
-    if (genMode === 'decision-sys1') {
-      return 'POST /v1/systemone'
-    }
+    if (genKind === 'video') return 'POST /v1/videos'
     const ep = activeProfile.textEndpointMode || 'chat-completions'
     return ep === 'responses'
       ? 'POST /v1/responses'
       : ep === 'messages'
         ? 'POST /v1/messages'
         : 'POST /v1/chat/completions'
-  }, [genMode, activeProfile.kind, activeProfile.imageEndpointMode, activeProfile.textEndpointMode])
+  }, [genKind, activeProfile.kind, activeProfile.imageEndpointMode, activeProfile.textEndpointMode])
 
   const handleEnhancePrompt = async () => {
-    const idea = rawIdea.trim() || prompt.trim()
+    const idea = prompt.trim()
     if (!idea) {
-      setErrorMsg('Tulis ide singkat dulu sebelum diracik.')
+      setGenError('Tulis ide prompt dulu sebelum dipercantik.')
       return
     }
-    setErrorMsg(null)
+    setGenError(null)
     setEnhancing(true)
     try {
-      const enhanced = await enhancePromptWithLlm(activeProfile, idea, stylePreset)
+      const enhanced = await enhancePromptWithLlm(
+        activeProfile,
+        idea,
+        stylePreset || 'High Detail'
+      )
       setPrompt(enhanced.prompt)
       setNegativePrompt(enhanced.negativePrompt)
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Gagal meracik prompt')
+      setGenError(err instanceof Error ? err.message : 'Gagal mempercantik prompt')
     } finally {
       setEnhancing(false)
     }
   }
 
-  const handleCancelGeneration = () => {
-    activeAbortRef.current?.abort()
-  }
-
   const handleGenerate = async () => {
-    setErrorMsg(null)
-
-    if (genMode === 'decision-sys1') {
-      const stateInput = sys1State.trim() || prompt.trim() || rawIdea.trim()
-      if (!stateInput) {
-        setErrorMsg('Masukkan teks State / skenario yang ingin dievaluasi oleh Agnes Sys1.')
-        return
-      }
-      let parsedQuestions: Record<string, unknown>
-      try {
-        const qObj = JSON.parse(sys1QuestionsJson) as unknown
-        if (!qObj || typeof qObj !== 'object' || Array.isArray(qObj)) {
-          throw new Error('Questions harus berupa JSON object')
-        }
-        parsedQuestions = qObj as Record<string, unknown>
-      } catch (err) {
-        setErrorMsg(
-          `Format JSON Questions tidak valid: ${err instanceof Error ? err.message : 'invalid JSON'}`
-        )
-        return
-      }
-
-      const ctrl = new AbortController()
-      activeAbortRef.current = ctrl
-      setGenerating(true)
-      setProgressPct(null)
-      setStatusMsg(`Menjalankan Agnes Sys1 (${decisionModel})...`)
-
-      try {
-        const res = await runDecisionWithSys1(activeProfile, {
-          model: decisionModel,
-          state: stateInput,
-          questions: parsedQuestions,
-          signal: ctrl.signal,
-        })
-        const card: GeneratedCard = {
-          id: `sys1-${Date.now()}`,
-          kind: 'decision',
-          blob: null,
-          title: stateInput.slice(0, 48),
-          modeLabel: `Sys1 Decision (${res.model})`,
-          decisionAnswers: res.answers,
-          decisionRaw: res.raw,
-        }
-        setResults((prev) => [card, ...prev])
-      } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : 'Gagal menjalankan Agnes Sys1')
-      } finally {
-        setGenerating(false)
-        setStatusMsg(null)
-        activeAbortRef.current = null
-      }
+    const basePrompt = prompt.trim()
+    if (!basePrompt) {
+      setGenError('Masukkan prompt terlebih dahulu.')
       return
     }
+    const finalPrompt = stylePreset ? `${basePrompt}, ${stylePreset}` : basePrompt
 
-    const finalPrompt = prompt.trim() || rawIdea.trim()
-    if (!finalPrompt) {
-      setErrorMsg('Masukkan prompt atau ide terlebih dahulu.')
-      return
-    }
-
+    setGenError(null)
     const ctrl = new AbortController()
     activeAbortRef.current = ctrl
     setGenerating(true)
     setProgressPct(null)
 
-    if (genMode === 'video-api') {
+    if (genKind === 'video') {
       const videoModel = activeProfile.videoModel?.trim() || 'agnes-video-2.5'
-      setStatusMsg(`Memulai pembuatan video via ${videoModel}...`)
+      setStatusMsg(`Memulai video (${videoModel})...`)
       try {
-        const res = await generateVideoWithProfile(
-          activeProfile,
-          `${finalPrompt}, ${stylePreset}`,
-          {
-            model: videoModel,
-            seconds: videoSeconds,
-            aspectRatio: videoAspect,
-            resolution: videoResolution,
-            signal: ctrl.signal,
-            onProgress: (stage, pct) => {
-              setStatusMsg(stage)
-              if (typeof pct === 'number') setProgressPct(pct)
-            },
-          }
-        )
+        const res = await generateVideoWithProfile(activeProfile, finalPrompt, {
+          model: videoModel,
+          mode: videoMode,
+          firstFrame: videoFirstFrame,
+          lastFrame: videoLastFrame,
+          referenceImages: videoRefImages,
+          seconds: videoSeconds,
+          aspectRatio: videoAspect,
+          resolution: videoResolution,
+          signal: ctrl.signal,
+          onProgress: (stage, pct) => {
+            setStatusMsg(stage)
+            if (typeof pct === 'number') setProgressPct(pct)
+          },
+        })
         const url = res.blob ? URL.createObjectURL(res.blob) : res.remoteUrl
         const card: GeneratedCard = {
           id: `vid-${Date.now()}`,
@@ -407,12 +467,11 @@ export function GeneratorTab({
           modeLabel: `${videoModel} (${res.usedMode})`,
         }
         setResults((prev) => [card, ...prev])
-
         if (res.blob) {
           await saveGalleryItem({
             id: card.id,
             kind: 'generated-video',
-            title: finalPrompt.slice(0, 48),
+            title: basePrompt.slice(0, 48),
             createdAt: Date.now(),
             mimeType: res.mimeType,
             blob: res.blob,
@@ -421,7 +480,7 @@ export function GeneratorTab({
           onGalleryUpdated()
         }
       } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : 'Gagal generate video')
+        setGenError(err instanceof Error ? err.message : 'Gagal generate video')
       } finally {
         setGenerating(false)
         setStatusMsg(null)
@@ -431,7 +490,7 @@ export function GeneratorTab({
       return
     }
 
-    const count = genMode === 'svg-nonvision' ? 1 : batchCount
+    const count = genKind === 'svg' ? 1 : batchCount
     const nextCards: GeneratedCard[] = []
 
     try {
@@ -439,19 +498,14 @@ export function GeneratorTab({
         setStatusMsg(
           count > 1
             ? `Membuat gambar ${i + 1}/${count}...`
-            : genMode === 'svg-nonvision'
-              ? `Membuat ilustrasi vector SVG via ${activeProfile.textModel}...`
-              : `Membuat gambar via ${activeProfile.imageModel}...`
+            : genKind === 'svg'
+              ? `Membuat SVG (${activeProfile.textModel})...`
+              : `Membuat gambar (${activeProfile.imageModel})...`
         )
 
-        if (genMode === 'svg-nonvision') {
+        if (genKind === 'svg') {
           const [w, h] = size.split('x').map(Number)
-          const svgMarkup = await generateSvgWithLlm(
-            activeProfile,
-            `${finalPrompt} (${stylePreset})`,
-            w,
-            h
-          )
+          const svgMarkup = await generateSvgWithLlm(activeProfile, finalPrompt, w, h)
           const pngBlob = await svgMarkupToPngBlob(svgMarkup, w, h)
           const url = URL.createObjectURL(pngBlob)
           const card: GeneratedCard = {
@@ -461,14 +515,13 @@ export function GeneratorTab({
             url,
             svgMarkup,
             title: `vector-${Date.now()}`,
-            modeLabel: `SVG Vector (${activeProfile.textModel})`,
+            modeLabel: `SVG (${activeProfile.textModel})`,
           }
           nextCards.push(card)
-
           await saveGalleryItem({
             id: card.id,
             kind: 'generated-svg',
-            title: finalPrompt.slice(0, 48),
+            title: basePrompt.slice(0, 48),
             createdAt: Date.now(),
             mimeType: 'image/png',
             blob: pngBlob,
@@ -477,11 +530,11 @@ export function GeneratorTab({
             meta: card.modeLabel,
           }).catch(() => undefined)
         } else {
-          const res = await generateImageWithProfile(
-            activeProfile,
-            `${finalPrompt}, ${stylePreset}`,
-            { size, negativePrompt, signal: ctrl.signal }
-          )
+          const res = await generateImageWithProfile(activeProfile, finalPrompt, {
+            size,
+            negativePrompt,
+            signal: ctrl.signal,
+          })
           const url = res.blob ? URL.createObjectURL(res.blob) : res.remoteUrl
           const card: GeneratedCard = {
             id: `gen-${Date.now()}-${i}`,
@@ -493,12 +546,11 @@ export function GeneratorTab({
             modeLabel: `${activeProfile.imageModel} (${res.usedMode})`,
           }
           nextCards.push(card)
-
           if (res.blob) {
             await saveGalleryItem({
               id: card.id,
               kind: 'generated-image',
-              title: finalPrompt.slice(0, 48),
+              title: basePrompt.slice(0, 48),
               createdAt: Date.now(),
               mimeType: res.mimeType,
               blob: res.blob,
@@ -515,11 +567,110 @@ export function GeneratorTab({
         setResults((prev) => [...nextCards, ...prev])
         onGalleryUpdated()
       }
-      setErrorMsg(err instanceof Error ? err.message : 'Gagal generate gambar')
+      setGenError(err instanceof Error ? err.message : 'Gagal generate gambar')
     } finally {
       setGenerating(false)
       setStatusMsg(null)
       activeAbortRef.current = null
+    }
+  }
+
+  const handleRunByokUpscale = async () => {
+    if (!upscaleSourceBlob) {
+      setUpscaleError('Pilih gambar terlebih dahulu untuk di-upscale.')
+      return
+    }
+    setUpscaleError(null)
+    const ctrl = new AbortController()
+    upscaleAbortRef.current = ctrl
+    setUpscaling(true)
+
+    try {
+      const res = await upscaleImageWithProfile(activeProfile, upscaleSourceBlob, {
+        preset: upscalePreset,
+        resolution: upscaleResolution,
+        customInstruction: upscaleInstruction,
+        model: activeProfile.imageModel,
+        signal: ctrl.signal,
+      })
+
+      const nextAfterUrl = res.blob ? URL.createObjectURL(res.blob) : res.remoteUrl || null
+      setUpscaleAfterUrl((prev) => {
+        if (prev?.startsWith('blob:')) URL.revokeObjectURL(prev)
+        return nextAfterUrl
+      })
+      setUpscaleAfterBlob(res.blob)
+      setUpscaleAfterRemoteUrl(res.remoteUrl || null)
+      setUpscaleUsedMode(`${activeProfile.imageModel} • ${res.usedMode}`)
+
+      if (res.blob) {
+        const dims = await readImageDimensions(res.blob)
+        setUpscaleAfterDims(dims.w > 0 ? dims : null)
+        await saveGalleryItem({
+          id: `byok-up-${Date.now()}`,
+          kind: 'upscale-photo',
+          title: `${upscaleSourceName} (BYOK ${upscaleResolution})`,
+          createdAt: Date.now(),
+          mimeType: res.mimeType,
+          blob: res.blob,
+          width: dims.w || undefined,
+          height: dims.h || undefined,
+          meta: `BYOK Upscale (${activeProfile.imageModel})`,
+        }).catch(() => undefined)
+        onGalleryUpdated()
+      } else {
+        setUpscaleAfterDims(null)
+      }
+    } catch (err) {
+      setUpscaleError(err instanceof Error ? err.message : 'Gagal upscale dengan BYOK key')
+    } finally {
+      setUpscaling(false)
+      upscaleAbortRef.current = null
+    }
+  }
+
+  const handleRunSys1 = async () => {
+    const stateInput = sys1State.trim() || prompt.trim()
+    if (!stateInput) {
+      setSys1Error('Masukkan teks State yang ingin dievaluasi.')
+      return
+    }
+    let parsedQuestions: Record<string, unknown>
+    try {
+      const qObj = JSON.parse(sys1QuestionsJson) as unknown
+      if (!qObj || typeof qObj !== 'object' || Array.isArray(qObj)) {
+        throw new Error('Questions harus berupa JSON object')
+      }
+      parsedQuestions = qObj as Record<string, unknown>
+    } catch (err) {
+      setSys1Error(
+        `Format JSON Questions tidak valid: ${err instanceof Error ? err.message : 'invalid JSON'}`
+      )
+      return
+    }
+
+    setSys1Error(null)
+    setSys1Running(true)
+    try {
+      const res = await runDecisionWithSys1(activeProfile, {
+        model: decisionModel,
+        state: stateInput,
+        questions: parsedQuestions,
+      })
+      setSys1Results((prev) => [
+        {
+          id: `sys1-${Date.now()}`,
+          title: stateInput.slice(0, 60),
+          model: res.model,
+          answers: res.answers,
+          raw: res.raw,
+        },
+        ...prev,
+      ])
+    } catch (err) {
+      setSys1Error(err instanceof Error ? err.message : 'Gagal menjalankan Agnes Sys1')
+    } finally {
+      setSys1Running(false)
     }
   }
 
@@ -544,191 +695,167 @@ export function GeneratorTab({
     a.click()
   }
 
-  return (
-    <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-      {/* Left Prompt & Generator Controls */}
-      <div className="space-y-4 lg:col-span-5">
-        {/* Active Gateway & Model Loader Bar */}
-        <div className="space-y-2.5 rounded-2xl border border-zinc-800 bg-zinc-900/70 p-3.5">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex min-w-0 flex-1 items-center gap-2">
-              <span
-                className={`h-2.5 w-2.5 shrink-0 rounded-full ${
-                  activeProfile.apiKey.trim() || activeProfile.kind === '9router'
-                    ? 'bg-emerald-400'
-                    : 'bg-amber-400'
-                }`}
-              />
-              <select
-                value={activeProfile.id}
-                onChange={(e) => onSelectProfile(e.target.value)}
-                aria-label="Pilih Profil API"
-                className="min-w-0 flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs font-semibold text-zinc-100 outline-none focus:border-violet-500"
-              >
-                {profiles.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <button
-              type="button"
-              onClick={onOpenSettings}
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-700"
-            >
-              <KeyRound className="h-3.5 w-3.5 text-violet-400" />
-              Atur Key
-            </button>
-          </div>
+  const downloadUpscaledByok = () => {
+    if (!upscaleAfterUrl) return
+    const a = document.createElement('a')
+    a.href = upscaleAfterUrl
+    a.download = `${upscaleSourceName.replace(/\.[^.]+$/, '')}-byok-${upscaleResolution}.png`
+    if (upscaleAfterRemoteUrl && !upscaleAfterBlob) {
+      a.target = '_blank'
+      a.rel = 'noopener noreferrer'
+    }
+    a.click()
+  }
 
-          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-400">
-            <span className="truncate font-mono">{modelSourceNote || 'Siap memuat model'}</span>
-            <button
-              type="button"
-              disabled={modelsLoading}
-              onClick={() => void loadModels(true)}
-              className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-1 text-[11px] font-medium text-zinc-200 hover:border-violet-500 disabled:opacity-50"
-            >
-              <RefreshCw className={`h-3 w-3 ${modelsLoading ? 'animate-spin' : ''}`} />
-              Muat Model API
-            </button>
-          </div>
+  return (
+    <div className="space-y-4">
+      {/* Unified Compact Header Strip */}
+      <div className="flex flex-col gap-3 rounded-2xl border border-zinc-800 bg-zinc-900/70 p-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex min-w-0 items-center gap-2">
+          <span
+            className={`h-2.5 w-2.5 shrink-0 rounded-full ${
+              needsApiKey ? 'bg-amber-400' : 'bg-emerald-400'
+            }`}
+          />
+          <select
+            value={activeProfile.id}
+            onChange={(e) => onSaveProfiles(profiles, e.target.value, tokenScope)}
+            aria-label="Pilih Profil BYOK"
+            className="min-w-0 max-w-[230px] flex-1 rounded-xl border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs font-semibold text-zinc-100 outline-none focus:border-violet-500"
+          >
+            {profiles.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            disabled={modelsLoading}
+            onClick={() => void loadModels(true)}
+            title="Muat ulang daftar model dari API"
+            className="inline-flex items-center gap-1 rounded-xl border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-[11px] font-medium text-zinc-300 hover:border-violet-500 hover:text-white disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3 w-3 ${modelsLoading ? 'animate-spin' : ''}`} />
+            <span className="hidden sm:inline">{modelSourceNote || 'Muat Model'}</span>
+          </button>
         </div>
 
-        <div className="space-y-4 rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4">
-          {/* Generation Mode */}
-          <div>
-            <label className="mb-2 block text-xs font-semibold uppercase tracking-wider text-zinc-400">
-              Mode AI Generator
-            </label>
-            <div className="grid grid-cols-2 gap-2">
+        {/* Unified BYOK Sub-tabs */}
+        <div className="flex flex-wrap gap-1 rounded-xl border border-zinc-800 bg-zinc-950/70 p-1">
+          {(
+            [
+              { id: 'generate', label: 'Generate', icon: Sparkles },
+              { id: 'upscale', label: 'Upscale AI', icon: Wand2 },
+              { id: 'sys1', label: 'Sys1', icon: BrainCircuit },
+              { id: 'settings', label: 'API & Model', icon: KeyRound },
+            ] as const
+          ).map((tab) => {
+            const Icon = tab.icon
+            const active = studioTab === tab.id
+            return (
               <button
+                key={tab.id}
                 type="button"
-                onClick={() => setGenMode('image-api')}
-                className={`rounded-xl border p-2.5 text-left transition ${
-                  genMode === 'image-api'
-                    ? 'border-violet-500 bg-violet-500/15 text-white'
-                    : 'border-zinc-800 bg-zinc-950/50 text-zinc-400 hover:border-zinc-700'
+                onClick={() => setStudioTab(tab.id)}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                  active
+                    ? 'bg-violet-600 text-white'
+                    : 'text-zinc-400 hover:text-zinc-100'
                 }`}
               >
-                <div className="inline-flex items-center gap-1.5 text-xs font-semibold">
-                  <Sparkles className="h-3.5 w-3.5 text-violet-400" />
-                  Image Gen API
-                </div>
-                <div className="mt-0.5 text-[10px] opacity-80">
-                  Agnes Image / DALL-E / Gemini
-                </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setGenMode('video-api')}
-                className={`rounded-xl border p-2.5 text-left transition ${
-                  genMode === 'video-api'
-                    ? 'border-fuchsia-500 bg-fuchsia-500/15 text-white'
-                    : 'border-zinc-800 bg-zinc-950/50 text-zinc-400 hover:border-zinc-700'
-                }`}
-              >
-                <div className="inline-flex items-center gap-1.5 text-xs font-semibold">
-                  <Film className="h-3.5 w-3.5 text-fuchsia-400" />
-                  Video Gen API
-                </div>
-                <div className="mt-0.5 text-[10px] opacity-80">
-                  Agnes Video (/v1/videos)
-                </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setGenMode('svg-nonvision')}
-                className={`rounded-xl border p-2.5 text-left transition ${
-                  genMode === 'svg-nonvision'
-                    ? 'border-sky-500 bg-sky-500/15 text-white'
-                    : 'border-zinc-800 bg-zinc-950/50 text-zinc-400 hover:border-zinc-700'
-                }`}
-              >
-                <div className="inline-flex items-center gap-1.5 text-xs font-semibold">
-                  <PenTool className="h-3.5 w-3.5 text-sky-400" />
-                  Vector SVG (Teks)
-                </div>
-                <div className="mt-0.5 text-[10px] opacity-80">
-                  Agnes 3.0 / 3.5 / semua LLM
-                </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setGenMode('decision-sys1')}
-                className={`rounded-xl border p-2.5 text-left transition ${
-                  genMode === 'decision-sys1'
-                    ? 'border-amber-500 bg-amber-500/15 text-white'
-                    : 'border-zinc-800 bg-zinc-950/50 text-zinc-400 hover:border-zinc-700'
-                }`}
-              >
-                <div className="inline-flex items-center gap-1.5 text-xs font-semibold">
-                  <BrainCircuit className="h-3.5 w-3.5 text-amber-400" />
-                  Decision (Sys1)
-                </div>
-                <div className="mt-0.5 text-[10px] opacity-80">
-                  Agnes Sys1 (/v1/systemone)
-                </div>
-              </button>
-            </div>
-          </div>
-
-          {/* Inline Model Selector & Endpoint Indicator */}
-          <div className="space-y-2 rounded-xl border border-zinc-800 bg-zinc-950/60 p-3">
-            <div className="flex items-center justify-between gap-2">
-              <label className="text-xs font-medium text-zinc-300">
-                Model Aktif ({expectedCategory.toUpperCase()})
-              </label>
-              <span className="rounded bg-zinc-900 px-2 py-0.5 font-mono text-[10px] text-violet-300">
-                {targetEndpointBadge}
-              </span>
-            </div>
-
-            {availableModels.length > 0 && (
-              <div className="space-y-1.5">
-                {availableModels.length > 8 && (
-                  <div className="relative">
-                    <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3 w-3 -translate-y-1/2 text-zinc-500" />
-                    <input
-                      type="text"
-                      value={modelSearch}
-                      onChange={(e) => setModelSearch(e.target.value)}
-                      placeholder="Filter daftar model..."
-                      className="w-full rounded-lg border border-zinc-800 bg-zinc-900 py-1 pl-7 pr-2 text-[11px] text-zinc-200 outline-none focus:border-violet-500"
-                    />
-                  </div>
+                <Icon className="h-3.5 w-3.5" />
+                <span>{tab.label}</span>
+                {tab.id === 'settings' && needsApiKey && (
+                  <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
                 )}
+              </button>
+            )
+          })}
+        </div>
+      </div>
+
+      {/* Slim Key Notice */}
+      {needsApiKey && studioTab !== 'settings' && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-200">
+          <span>
+            API Key untuk <strong>{activeProfile.name}</strong> belum diisi.
+          </span>
+          <button
+            type="button"
+            onClick={() => setStudioTab('settings')}
+            className="rounded-lg bg-amber-500/20 px-2.5 py-1 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/30"
+          >
+            Atur API Key
+          </button>
+        </div>
+      )}
+
+      {/* SUB-TAB 1: GENERATE */}
+      {studioTab === 'generate' && (
+        <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+          <div className="space-y-4 rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4 lg:col-span-5">
+            {/* Simple 3-type switcher */}
+            <div className="grid grid-cols-3 gap-1.5 rounded-xl border border-zinc-800 bg-zinc-950/60 p-1">
+              {(
+                [
+                  { id: 'image', label: 'Gambar', icon: Sparkles },
+                  { id: 'video', label: 'Video', icon: Film },
+                  { id: 'svg', label: 'Vector SVG', icon: PenTool },
+                ] as const
+              ).map((item) => {
+                const Icon = item.icon
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setGenKind(item.id)}
+                    className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition ${
+                      genKind === item.id
+                        ? 'bg-violet-600 text-white'
+                        : 'text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    <Icon className="h-3.5 w-3.5" />
+                    {item.label}
+                  </button>
+                )
+              })}
+            </div>
+
+            {/* Compact Model Picker */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-xs text-zinc-400">Model</label>
+                <span className="rounded bg-zinc-950 px-2 py-0.5 font-mono text-[10px] text-violet-300">
+                  {activeGenEndpoint}
+                </span>
+              </div>
+              {availableModels.length > 0 ? (
                 <select
                   value={
-                    availableModels.some((m) => m.id === activeModelValue)
-                      ? activeModelValue
+                    availableModels.some((m) => m.id === activeGenModelValue)
+                      ? activeGenModelValue
                       : '__custom__'
                   }
                   onChange={(e) => {
-                    if (e.target.value !== '__custom__') {
-                      setActiveModelValue(e.target.value)
-                    }
+                    if (e.target.value !== '__custom__') setActiveGenModelValue(e.target.value)
                   }}
-                  className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100 outline-none focus:border-violet-500"
+                  className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-100 outline-none focus:border-violet-500"
                 >
-                  <option value="__custom__">-- Custom / ketik manual di bawah --</option>
-                  {orderedModelsForMode.primary.length > 0 && (
-                    <optgroup label={`Direkomendasikan (${expectedCategory})`}>
-                      {orderedModelsForMode.primary.map((m) => (
+                  <option value="__custom__">Custom ({activeGenModelValue || 'ketik di opsi lanjutan'})</option>
+                  {groupedGenModels.primary.length > 0 && (
+                    <optgroup label={`Direkomendasikan (${expectedGenCategory})`}>
+                      {groupedGenModels.primary.map((m) => (
                         <option key={m.id} value={m.id}>
                           {m.id}
-                          {m.isFallback ? ' (preset)' : ''}
                         </option>
                       ))}
                     </optgroup>
                   )}
-                  {orderedModelsForMode.secondary.length > 0 && (
+                  {groupedGenModels.secondary.length > 0 && (
                     <optgroup label="Model Lainnya">
-                      {orderedModelsForMode.secondary.map((m) => (
+                      {groupedGenModels.secondary.map((m) => (
                         <option key={m.id} value={m.id}>
                           [{m.category}] {m.id}
                         </option>
@@ -736,169 +863,181 @@ export function GeneratorTab({
                     </optgroup>
                   )}
                 </select>
-              </div>
-            )}
-
-            <input
-              type="text"
-              value={activeModelValue}
-              onChange={(e) => setActiveModelValue(e.target.value)}
-              placeholder="Atau ketik ID model manual..."
-              className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-200 outline-none focus:border-violet-500"
-            />
-
-            {hasModeMismatch && (
-              <div className="flex items-start justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2 text-[11px] text-amber-200">
-                <div className="flex items-start gap-1.5">
-                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
-                  <span>
-                    Model <span className="font-mono">{activeModelValue}</span> bertipe{' '}
-                    <strong>{activeModelCategory}</strong>, tidak cocok untuk mode ini.
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (activeModelCategory === 'video') setGenMode('video-api')
-                    else if (activeModelCategory === 'decision') setGenMode('decision-sys1')
-                    else if (activeModelCategory === 'image') setGenMode('image-api')
-                  }}
-                  className="shrink-0 rounded bg-amber-500/20 px-2 py-0.5 font-semibold text-amber-100 hover:bg-amber-500/30"
-                >
-                  Pindah Mode
-                </button>
-              </div>
-            )}
-          </div>
-
-          {genMode === 'decision-sys1' ? (
-            <div className="space-y-3">
-              <div>
-                <label className="mb-1 block text-xs text-zinc-400">
-                  State / Konteks yang Dievaluasi
-                </label>
-                <textarea
-                  rows={3}
-                  value={sys1State}
-                  onChange={(e) => setSys1State(e.target.value)}
-                  placeholder="Contoh: User ingin membuat poster neon cyberpunk resolusi rendah menjadi 4K tajam..."
-                  className="w-full rounded-xl border border-zinc-700 bg-zinc-950 p-3 text-xs text-zinc-100 outline-none focus:border-amber-500"
+              ) : (
+                <input
+                  type="text"
+                  value={activeGenModelValue}
+                  onChange={(e) => setActiveGenModelValue(e.target.value)}
+                  className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-100 outline-none focus:border-violet-500"
                 />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs text-zinc-400">
-                  Questions Schema (JSON)
-                </label>
-                <textarea
-                  rows={7}
-                  value={sys1QuestionsJson}
-                  onChange={(e) => setSys1QuestionsJson(e.target.value)}
-                  className="w-full rounded-xl border border-zinc-700 bg-zinc-950 p-2.5 font-mono text-[11px] text-zinc-200 outline-none focus:border-amber-500"
-                />
-              </div>
-            </div>
-          ) : (
-            <>
-              {/* Non-vision Prompt Studio */}
-              <div className="space-y-2 rounded-xl border border-zinc-800 bg-zinc-950/50 p-3">
-                <label className="block text-xs font-medium text-zinc-300">
-                  1. Ide Singkat (Bahasa Indonesia / Inggris)
-                </label>
-                <div className="flex flex-col gap-2 sm:flex-row">
-                  <input
-                    type="text"
-                    value={rawIdea}
-                    onChange={(e) => setRawIdea(e.target.value)}
-                    placeholder="Contoh: Kucing oranye pakai jaket cyberpunk di Jakarta malam..."
-                    className="flex-1 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-violet-500"
-                  />
-                  <button
-                    type="button"
-                    disabled={enhancing}
-                    onClick={handleEnhancePrompt}
-                    className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-violet-500/50 bg-violet-600/20 px-3 py-2 text-xs font-semibold text-violet-200 hover:bg-violet-600/30 disabled:opacity-50"
-                  >
-                    {enhancing ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Wand2 className="h-3.5 w-3.5" />
-                    )}
-                    Racik Prompt AI
-                  </button>
-                </div>
-                <p className="text-[11px] text-zinc-500">
-                  Memakai model teks ({activeProfile.textModel}) untuk menyusun prompt detail.
-                </p>
-              </div>
-
-              {/* Style Chips */}
-              <div>
-                <label className="mb-1.5 block text-xs text-zinc-400">Gaya Visual</label>
-                <div className="flex flex-wrap gap-1.5">
-                  {STYLE_CHIPS.map((s) => (
-                    <button
-                      key={s}
-                      type="button"
-                      onClick={() => setStylePreset(s)}
-                      className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
-                        stylePreset === s
-                          ? 'border-violet-500 bg-violet-600 text-white'
-                          : 'border-zinc-800 bg-zinc-950/60 text-zinc-400 hover:border-zinc-700'
-                      }`}
-                    >
-                      {s}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {/* Detailed Prompt */}
-              <div>
-                <label className="mb-1 block text-xs text-zinc-400">2. Prompt Akhir</label>
-                <textarea
-                  rows={3}
-                  value={prompt}
-                  onChange={(e) => setPrompt(e.target.value)}
-                  placeholder="Tulis prompt lengkap di sini atau pakai tombol 'Racik Prompt AI' di atas..."
-                  className="w-full rounded-xl border border-zinc-700 bg-zinc-950 p-3 text-xs text-zinc-100 outline-none focus:border-violet-500"
-                />
-              </div>
-
-              {genMode === 'image-api' && (
-                <div>
-                  <label className="mb-1 block text-xs text-zinc-400">
-                    Negative Prompt (Opsional)
-                  </label>
-                  <input
-                    type="text"
-                    value={negativePrompt}
-                    onChange={(e) => setNegativePrompt(e.target.value)}
-                    className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-300 outline-none focus:border-violet-500"
-                  />
-                </div>
               )}
 
-              {genMode === 'video-api' ? (
+              {hasGenMismatch && (
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
+                  <span className="inline-flex items-center gap-1">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                    Model ini bertipe {activeModelCategory}.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (activeModelCategory === 'video') setGenKind('video')
+                      else if (activeModelCategory === 'decision') setStudioTab('sys1')
+                      else if (activeModelCategory === 'image') setGenKind('image')
+                    }}
+                    className="rounded bg-amber-500/20 px-2 py-0.5 font-semibold text-amber-100"
+                  >
+                    Pindah
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Single Prompt Box + Inline Enhance */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-xs text-zinc-400">Prompt</label>
+                <button
+                  type="button"
+                  disabled={enhancing}
+                  onClick={handleEnhancePrompt}
+                  className="inline-flex items-center gap-1 rounded-lg border border-violet-500/40 bg-violet-600/15 px-2.5 py-1 text-[11px] font-semibold text-violet-200 hover:bg-violet-600/25 disabled:opacity-50"
+                >
+                  {enhancing ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Wand2 className="h-3 w-3" />
+                  )}
+                  Percantik Prompt
+                </button>
+              </div>
+              <textarea
+                rows={4}
+                value={prompt}
+                onChange={(e) => setPrompt(e.target.value)}
+                placeholder="Deskripsikan gambar atau video yang ingin dibuat (Indonesia / Inggris)..."
+                className="w-full rounded-xl border border-zinc-700 bg-zinc-950 p-3 text-xs text-zinc-100 outline-none focus:border-violet-500"
+              />
+            </div>
+
+            {/* Compact Style + Size/Video Controls */}
+            {genKind === 'video' ? (
+              <div className="space-y-3">
+                <div>
+                  <label className="mb-1 block text-[11px] text-zinc-400">Mode Video</label>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {(
+                      [
+                        { id: 'text', label: 'Teks' },
+                        { id: 'keyframe', label: 'Keyframe' },
+                        { id: 'reference', label: 'Referensi' },
+                      ] as const
+                    ).map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => setVideoMode(m.id)}
+                        className={`rounded-xl border py-1.5 text-xs font-semibold transition ${
+                          videoMode === m.id
+                            ? 'border-fuchsia-500 bg-fuchsia-500/20 text-white'
+                            : 'border-zinc-800 bg-zinc-950/60 text-zinc-400 hover:border-zinc-700'
+                        }`}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {videoMode === 'keyframe' && (
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <div className="rounded-xl border border-zinc-800 bg-zinc-950/60 p-2.5">
+                      <div className="mb-1 flex items-center justify-between text-[11px] text-zinc-400">
+                        <span>First Frame</span>
+                        {videoFirstFrame && (
+                          <button
+                            type="button"
+                            onClick={() => setVideoFirstFrame(null)}
+                            className="text-rose-400 hover:underline"
+                          >
+                            Hapus
+                          </button>
+                        )}
+                      </div>
+                      <input
+                        type="file"
+                        accept="image/*"
+                        onChange={(e) => setVideoFirstFrame(e.target.files?.[0] || null)}
+                        className="w-full text-[11px] text-zinc-300 file:mr-2 file:rounded-lg file:border-0 file:bg-zinc-800 file:px-2 file:py-1 file:text-[11px] file:text-zinc-200"
+                      />
+                    </div>
+                    <div className="rounded-xl border border-zinc-800 bg-zinc-950/60 p-2.5">
+                      <div className="mb-1 flex items-center justify-between text-[11px] text-zinc-400">
+                        <span>Last Frame (Opsional)</span>
+                        {videoLastFrame && (
+                          <button
+                            type="button"
+                            onClick={() => setVideoLastFrame(null)}
+                            className="text-rose-400 hover:underline"
+                          >
+                            Hapus
+                          </button>
+                        )}
+                      </div>
+                      <input
+                        type="file"
+                        accept="image/*"
+                        onChange={(e) => setVideoLastFrame(e.target.files?.[0] || null)}
+                        className="w-full text-[11px] text-zinc-300 file:mr-2 file:rounded-lg file:border-0 file:bg-zinc-800 file:px-2 file:py-1 file:text-[11px] file:text-zinc-200"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {videoMode === 'reference' && (
+                  <div className="rounded-xl border border-zinc-800 bg-zinc-950/60 p-2.5">
+                    <div className="mb-1 flex items-center justify-between text-[11px] text-zinc-400">
+                      <span>Gambar Referensi ({videoRefImages.length}/4)</span>
+                      {videoRefImages.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setVideoRefImages([])}
+                          className="text-rose-400 hover:underline"
+                        >
+                          Hapus Semua
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      multiple
+                      onChange={(e) =>
+                        setVideoRefImages(Array.from(e.target.files || []).slice(0, 4))
+                      }
+                      className="w-full text-[11px] text-zinc-300 file:mr-2 file:rounded-lg file:border-0 file:bg-zinc-800 file:px-2 file:py-1 file:text-[11px] file:text-zinc-200"
+                    />
+                  </div>
+                )}
+
                 <div className="grid grid-cols-3 gap-2">
                   <div>
-                    <label className="mb-1 block text-xs text-zinc-400">Durasi</label>
+                    <label className="mb-1 block text-[11px] text-zinc-400">Durasi</label>
                     <select
                       value={videoSeconds}
                       onChange={(e) => setVideoSeconds(e.target.value as '5' | '10')}
-                      className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-2 py-2 text-xs text-zinc-200 outline-none focus:border-fuchsia-500"
+                      className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-2 py-2 text-xs text-zinc-200 outline-none"
                     >
                       <option value="5">5 detik</option>
                       <option value="10">10 detik</option>
                     </select>
                   </div>
                   <div>
-                    <label className="mb-1 block text-xs text-zinc-400">Aspek</label>
+                    <label className="mb-1 block text-[11px] text-zinc-400">Aspek</label>
                     <select
                       value={videoAspect}
-                      onChange={(e) =>
-                        setVideoAspect(e.target.value as '16:9' | '9:16' | '1:1')
-                      }
-                      className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-2 py-2 text-xs text-zinc-200 outline-none focus:border-fuchsia-500"
+                      onChange={(e) => setVideoAspect(e.target.value as '16:9' | '9:16' | '1:1')}
+                      className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-2 py-2 text-xs text-zinc-200 outline-none"
                     >
                       <option value="16:9">16:9</option>
                       <option value="9:16">9:16</option>
@@ -906,291 +1045,720 @@ export function GeneratorTab({
                     </select>
                   </div>
                   <div>
-                    <label className="mb-1 block text-xs text-zinc-400">Resolusi</label>
+                    <label className="mb-1 block text-[11px] text-zinc-400">Resolusi</label>
                     <select
                       value={videoResolution}
                       onChange={(e) => setVideoResolution(e.target.value as '720P' | '1080P')}
-                      className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-2 py-2 text-xs text-zinc-200 outline-none focus:border-fuchsia-500"
+                      className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-2 py-2 text-xs text-zinc-200 outline-none"
                     >
                       <option value="720P">720P</option>
                       <option value="1080P">1080P</option>
                     </select>
                   </div>
                 </div>
-              ) : (
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="mb-1 block text-xs text-zinc-400">Rasio / Ukuran</label>
-                    <select
-                      value={size}
-                      onChange={(e) =>
-                        setSize(e.target.value as '1024x1024' | '1024x1792' | '1792x1024')
-                      }
-                      className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-xs text-zinc-200 outline-none focus:border-violet-500"
-                    >
-                      <option value="1024x1024">1:1 Persegi (1024×1024)</option>
-                      <option value="1024x1792">9:16 HP / Story (1024×1792)</option>
-                      <option value="1792x1024">16:9 Laptop / Banner (1792×1024)</option>
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className="mb-1 block text-xs text-zinc-400">Jumlah Batch</label>
-                    <div className="grid grid-cols-3 gap-1.5">
-                      {([1, 2, 4] as const).map((n) => (
-                        <button
-                          key={n}
-                          type="button"
-                          disabled={genMode === 'svg-nonvision' && n > 1}
-                          onClick={() => setBatchCount(n)}
-                          className={`rounded-xl border py-2 text-xs font-semibold ${
-                            (genMode === 'svg-nonvision' ? 1 : batchCount) === n
-                              ? 'border-violet-500 bg-violet-600 text-white'
-                              : 'border-zinc-800 bg-zinc-950/60 text-zinc-300 disabled:opacity-40'
-                          }`}
-                        >
-                          {n}×
-                        </button>
-                      ))}
-                    </div>
-                  </div>
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="mb-1 block text-[11px] text-zinc-400">Gaya Visual</label>
+                  <select
+                    value={stylePreset}
+                    onChange={(e) => setStylePreset(e.target.value)}
+                    className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-xs text-zinc-200 outline-none"
+                  >
+                    {STYLE_OPTIONS.map((opt) => (
+                      <option key={opt.label} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
                 </div>
-              )}
-            </>
-          )}
+                <div>
+                  <label className="mb-1 block text-[11px] text-zinc-400">Ukuran</label>
+                  <select
+                    value={size}
+                    onChange={(e) =>
+                      setSize(e.target.value as '1024x1024' | '1024x1792' | '1792x1024')
+                    }
+                    className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-xs text-zinc-200 outline-none"
+                  >
+                    <option value="1024x1024">1:1 Persegi</option>
+                    <option value="1024x1792">9:16 Story</option>
+                    <option value="1792x1024">16:9 Banner</option>
+                  </select>
+                </div>
+              </div>
+            )}
 
-          {generating && progressPct !== null && (
-            <div className="space-y-1">
+            {/* Collapsible Advanced Options */}
+            <details className="rounded-xl border border-zinc-800 bg-zinc-950/50 px-3 py-2 text-xs">
+              <summary className="inline-flex cursor-pointer items-center gap-1.5 font-medium text-zinc-400 hover:text-zinc-200">
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+                Opsi Lanjutan (Batch, Negative Prompt, Model Manual)
+              </summary>
+              <div className="mt-3 space-y-2.5">
+                <div>
+                  <label className="mb-1 block text-[11px] text-zinc-400">ID Model Manual</label>
+                  <input
+                    type="text"
+                    value={activeGenModelValue}
+                    onChange={(e) => setActiveGenModelValue(e.target.value)}
+                    className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100 outline-none"
+                  />
+                </div>
+                {genKind === 'image' && (
+                  <>
+                    <div>
+                      <label className="mb-1 block text-[11px] text-zinc-400">Negative Prompt</label>
+                      <input
+                        type="text"
+                        value={negativePrompt}
+                        onChange={(e) => setNegativePrompt(e.target.value)}
+                        className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-300 outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] text-zinc-400">Jumlah Batch</label>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {([1, 2, 4] as const).map((n) => (
+                          <button
+                            key={n}
+                            type="button"
+                            onClick={() => setBatchCount(n)}
+                            className={`rounded-lg border py-1.5 text-xs font-semibold ${
+                              batchCount === n
+                                ? 'border-violet-500 bg-violet-600 text-white'
+                                : 'border-zinc-800 bg-zinc-900 text-zinc-300'
+                            }`}
+                          >
+                            {n}×
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </>
+                )}
+              </div>
+            </details>
+
+            {generating && progressPct !== null && (
               <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
                 <div
                   className="h-full bg-gradient-to-r from-violet-500 to-fuchsia-500 transition-all"
                   style={{ width: `${Math.max(4, Math.min(100, progressPct))}%` }}
                 />
               </div>
-            </div>
-          )}
+            )}
 
-          {errorMsg && (
-            <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-200">
-              {errorMsg}
-            </div>
-          )}
+            {genError && (
+              <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-200">
+                {genError}
+              </div>
+            )}
 
-          <div className="flex gap-2">
-            <button
-              type="button"
-              disabled={generating}
-              onClick={handleGenerate}
-              className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-violet-600 to-fuchsia-600 px-4 py-3 text-sm font-semibold text-white shadow-lg shadow-violet-600/20 transition hover:brightness-110 disabled:opacity-50"
-            >
-              {generating ? (
-                <>
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                  <span className="truncate">{statusMsg || 'Generating...'}</span>
-                </>
-              ) : (
-                <>
-                  <Sparkles className="h-4 w-4" />
-                  {genMode === 'video-api'
-                    ? 'Generate Video (BYOK)'
-                    : genMode === 'decision-sys1'
-                      ? 'Evaluasi Decision Sys1'
-                      : 'Generate Sekarang (BYOK)'}
-                </>
-              )}
-            </button>
-
-            {generating && (
+            <div className="flex gap-2">
               <button
                 type="button"
-                onClick={handleCancelGeneration}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-rose-500/40 bg-rose-500/15 px-3 py-3 text-xs font-semibold text-rose-200 hover:bg-rose-500/25"
-                title="Batalkan"
+                disabled={generating}
+                onClick={handleGenerate}
+                className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-violet-600 to-fuchsia-600 px-4 py-3 text-sm font-semibold text-white shadow-lg shadow-violet-600/20 transition hover:brightness-110 disabled:opacity-50"
               >
-                <Square className="h-3.5 w-3.5 fill-current" />
-                Batal
+                {generating ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    <span className="truncate">{statusMsg || 'Generating...'}</span>
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="h-4 w-4" />
+                    {genKind === 'video' ? 'Buat Video' : 'Generate'}
+                  </>
+                )}
               </button>
+              {generating && (
+                <button
+                  type="button"
+                  onClick={() => activeAbortRef.current?.abort()}
+                  className="inline-flex items-center gap-1 rounded-xl border border-rose-500/40 bg-rose-500/15 px-3 py-3 text-xs font-semibold text-rose-200"
+                >
+                  <Square className="h-3.5 w-3.5 fill-current" />
+                  Batal
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Results Grid */}
+          <div className="space-y-3 lg:col-span-7">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-zinc-200">
+                Hasil ({results.length})
+              </h3>
+              <span className="text-xs text-zinc-500">Otomatis tersimpan di Galeri</span>
+            </div>
+
+            {results.length === 0 ? (
+              <div className="flex min-h-[340px] flex-col items-center justify-center rounded-2xl border border-zinc-800 bg-zinc-900/40 p-6 text-center">
+                <Sparkles className="mb-3 h-8 w-8 text-violet-400/70" />
+                <p className="text-sm font-medium text-zinc-300">Siap Membuat Konten AI</p>
+                <p className="mt-1 max-w-md text-xs text-zinc-500">
+                  Tulis prompt di sebelah kiri untuk membuat gambar, video, atau SVG menggunakan API Key Anda sendiri.
+                </p>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                {results.map((card) =>
+                  card.kind === 'video' ? (
+                    <div
+                      key={card.id}
+                      className="col-span-1 overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-900/70 sm:col-span-2"
+                    >
+                      <div className="aspect-video bg-zinc-950">
+                        {card.url ? (
+                          <YouTubeVideoPlayer src={card.url} title={card.title} compact />
+                        ) : (
+                          <div className="flex h-full items-center justify-center text-xs text-zinc-400">
+                            Video tersedia di URL eksternal
+                          </div>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2 p-3">
+                        <span className="truncate font-mono text-[11px] text-zinc-400">
+                          {card.modeLabel}
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          {card.url && (
+                            <button
+                              type="button"
+                              onClick={() => downloadCard(card, false)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-800 px-2.5 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700"
+                            >
+                              <Download className="h-3.5 w-3.5" />
+                              MP4
+                            </button>
+                          )}
+                          {card.remoteUrl && (
+                            <a
+                              href={card.remoteUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-800 px-2.5 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700"
+                            >
+                              <ExternalLink className="h-3.5 w-3.5" />
+                              URL
+                            </a>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div
+                      key={card.id}
+                      className="overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-900/70"
+                    >
+                      <div className="checkerboard-bg aspect-square overflow-hidden">
+                        {card.url && (
+                          <img
+                            src={card.url}
+                            alt={card.title}
+                            className="h-full w-full object-contain"
+                          />
+                        )}
+                      </div>
+                      <div className="space-y-2 p-3">
+                        <div className="truncate font-mono text-[11px] text-zinc-400">
+                          {card.modeLabel}
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {card.blob && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setStudioTab('upscale')
+                                void loadSourceForByokUpscale(card.blob!, card.title)
+                              }}
+                              className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg bg-violet-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-violet-500"
+                            >
+                              <Wand2 className="h-3.5 w-3.5" />
+                              Upscale BYOK
+                            </button>
+                          )}
+                          {card.blob && (
+                            <button
+                              type="button"
+                              onClick={() => onSendToUpscaler(card.blob!, card.title)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-800 px-2 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700"
+                              title="Kirim ke Upscaler Lokal (WebGL/ONNX)"
+                            >
+                              <ArrowUpRight className="h-3.5 w-3.5" />
+                              Lokal
+                            </button>
+                          )}
+                          {card.url && (
+                            <button
+                              type="button"
+                              onClick={() => downloadCard(card, false)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-800 px-2.5 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700"
+                            >
+                              <Download className="h-3.5 w-3.5" />
+                              PNG
+                            </button>
+                          )}
+                          {card.svgMarkup && (
+                            <button
+                              type="button"
+                              onClick={() => downloadCard(card, true)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/10 px-2 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20"
+                            >
+                              SVG
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  )
+                )}
+              </div>
             )}
           </div>
         </div>
-      </div>
+      )}
 
-      {/* Right Results Grid */}
-      <div className="space-y-4 lg:col-span-7">
-        <div className="flex items-center justify-between">
-          <h3 className="text-sm font-semibold text-zinc-200">
-            Hasil Generate Sesi Ini ({results.length})
-          </h3>
-          <span className="text-xs text-zinc-500">Otomatis tersimpan di Galeri Lokal</span>
-        </div>
+      {/* SUB-TAB 2: BYOK AI UPSCALE */}
+      {studioTab === 'upscale' && (
+        <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+          <div className="space-y-4 rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4 lg:col-span-5">
+            <input
+              ref={upscaleFileRef}
+              type="file"
+              accept="image/*"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0]
+                if (file) {
+                  void loadSourceForByokUpscale(file, file.name)
+                }
+                e.target.value = ''
+              }}
+            />
 
-        {results.length === 0 ? (
-          <div className="flex min-h-[340px] flex-col items-center justify-center rounded-2xl border border-zinc-800 bg-zinc-900/40 p-6 text-center">
-            <Sparkles className="mb-3 h-8 w-8 text-violet-400/70" />
-            <p className="text-sm font-medium text-zinc-300">
-              Belum ada hasil yang dibuat di sesi ini
-            </p>
-            <p className="mt-1 max-w-md text-xs text-zinc-500">
-              Support penuh Agnes AI (<span className="font-mono">apihub.agnes-ai.com/v1</span>) untuk Image (<span className="font-mono">/images/generations</span>), Video (<span className="font-mono">/videos</span> + <span className="font-mono">/agnesapi</span>), Text, dan Sys1 Decision, plus 9Router &amp; Gemini.
-            </p>
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            {results.map((card) => {
-              if (card.kind === 'decision') {
-                return (
-                  <div
-                    key={card.id}
-                    className="col-span-1 space-y-3 rounded-2xl border border-amber-500/30 bg-zinc-900/80 p-4 sm:col-span-2"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-300">
-                        <BrainCircuit className="h-4 w-4" />
-                        {card.modeLabel}
-                      </span>
-                      <span className="truncate text-[11px] text-zinc-400">{card.title}</span>
-                    </div>
-                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                      {Object.entries(card.decisionAnswers || {}).map(([key, val]) => (
-                        <div
-                          key={key}
-                          className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-2.5"
-                        >
-                          <div className="font-mono text-[11px] font-semibold text-zinc-300">
-                            {key}
-                          </div>
-                          <pre className="mt-1 whitespace-pre-wrap font-mono text-[11px] text-amber-200">
-                            {JSON.stringify(val, null, 2)}
-                          </pre>
-                        </div>
-                      ))}
-                    </div>
-                    <details className="text-[11px] text-zinc-400">
-                      <summary className="cursor-pointer hover:text-zinc-200">
-                        Lihat JSON Lengkap
-                      </summary>
-                      <pre className="mt-2 max-h-48 overflow-auto rounded-lg bg-zinc-950 p-2 font-mono text-[10px] text-zinc-300">
-                        {JSON.stringify(card.decisionRaw, null, 2)}
-                      </pre>
-                    </details>
+            {!upscaleSourceBlob ? (
+              <button
+                type="button"
+                onClick={() => upscaleFileRef.current?.click()}
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={(e) => {
+                  e.preventDefault()
+                  const file = e.dataTransfer.files?.[0]
+                  if (file && file.type.startsWith('image/')) {
+                    void loadSourceForByokUpscale(file, file.name)
+                  }
+                }}
+                className="flex w-full flex-col items-center justify-center rounded-2xl border-2 border-dashed border-zinc-700 bg-zinc-950/60 p-6 text-center transition hover:border-violet-500"
+              >
+                <FileUp className="mb-2 h-7 w-7 text-violet-400" />
+                <span className="text-xs font-semibold text-zinc-200">
+                  Pilih atau Tarik Foto ke Sini
+                </span>
+                <span className="mt-1 text-[11px] text-zinc-500">
+                  Upscale &amp; restorasi HD memakai model API Key Anda
+                </span>
+              </button>
+            ) : (
+              <div className="flex items-center justify-between gap-2 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3">
+                <div className="min-w-0">
+                  <div className="truncate text-xs font-semibold text-zinc-100">
+                    {upscaleSourceName}
                   </div>
-                )
-              }
-
-              if (card.kind === 'video') {
-                return (
-                  <div
-                    key={card.id}
-                    className="col-span-1 overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-900/70 sm:col-span-2"
-                  >
-                    <div className="aspect-video bg-zinc-950">
-                      {card.url ? (
-                        <YouTubeVideoPlayer src={card.url} title={card.title} compact />
-                      ) : (
-                        <div className="flex h-full items-center justify-center text-xs text-zinc-400">
-                          Video tersedia di URL eksternal
-                        </div>
-                      )}
-                    </div>
-                    <div className="flex flex-wrap items-center justify-between gap-2 p-3">
-                      <span className="truncate font-mono text-[11px] text-zinc-400">
-                        {card.modeLabel}
-                      </span>
-                      <div className="flex items-center gap-1.5">
-                        {card.url && (
-                          <button
-                            type="button"
-                            onClick={() => downloadCard(card, false)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-800 px-2.5 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700"
-                          >
-                            <Download className="h-3.5 w-3.5" />
-                            Unduh MP4
-                          </button>
-                        )}
-                        {card.remoteUrl && (
-                          <a
-                            href={card.remoteUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-800 px-2.5 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700"
-                          >
-                            <ExternalLink className="h-3.5 w-3.5" />
-                            Buka URL
-                          </a>
-                        )}
-                      </div>
-                    </div>
+                  <div className="text-[11px] text-zinc-400">
+                    {upscaleSourceDims ? `${upscaleSourceDims.w}×${upscaleSourceDims.h} • ` : ''}
+                    {formatBytes(upscaleSourceBlob.size)}
                   </div>
-                )
-              }
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => upscaleFileRef.current?.click()}
+                    className="rounded-lg border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700"
+                  >
+                    Ganti
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (upscaleBeforeUrl?.startsWith('blob:')) {
+                        URL.revokeObjectURL(upscaleBeforeUrl)
+                      }
+                      if (upscaleAfterUrl?.startsWith('blob:')) {
+                        URL.revokeObjectURL(upscaleAfterUrl)
+                      }
+                      setUpscaleSourceBlob(null)
+                      setUpscaleBeforeUrl(null)
+                      setUpscaleAfterBlob(null)
+                      setUpscaleAfterUrl(null)
+                      setUpscaleAfterRemoteUrl(null)
+                      setUpscaleSourceDims(null)
+                      setUpscaleAfterDims(null)
+                      setUpscaleUsedMode(null)
+                    }}
+                    className="rounded-lg border border-zinc-800 p-1 text-zinc-400 hover:text-rose-400"
+                    title="Hapus"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
 
-              return (
-                <div
-                  key={card.id}
-                  className="overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-900/70"
+            {/* Image Model Selector for Upscale */}
+            <div>
+              <label className="mb-1 block text-xs text-zinc-400">Model Gambar BYOK</label>
+              {availableModels.length > 0 ? (
+                <select
+                  value={
+                    availableModels.some((m) => m.id === activeProfile.imageModel)
+                      ? activeProfile.imageModel
+                      : '__custom__'
+                  }
+                  onChange={(e) => {
+                    if (e.target.value !== '__custom__') {
+                      updateActiveProfile({ ...activeProfile, imageModel: e.target.value })
+                    }
+                  }}
+                  className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-100 outline-none focus:border-violet-500"
                 >
-                  <div className="checkerboard-bg aspect-square overflow-hidden">
-                    {card.url && (
-                      <img
-                        src={card.url}
-                        alt={card.title}
-                        className="h-full w-full object-contain"
-                      />
-                    )}
-                  </div>
-                  <div className="space-y-2 p-3">
-                    <div className="flex items-center justify-between text-[11px] text-zinc-400">
-                      <span className="truncate font-mono">{card.modeLabel}</span>
-                    </div>
-                    <div className="flex flex-wrap gap-1.5">
-                      {card.blob && (
+                  <option value="__custom__">Custom ({activeProfile.imageModel})</option>
+                  {imageModelsOnly.primary.length > 0 && (
+                    <optgroup label="Model Gambar">
+                      {imageModelsOnly.primary.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.id}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {imageModelsOnly.secondary.length > 0 && (
+                    <optgroup label="Model Lainnya">
+                      {imageModelsOnly.secondary.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          [{m.category}] {m.id}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                </select>
+              ) : (
+                <input
+                  type="text"
+                  value={activeProfile.imageModel}
+                  onChange={(e) =>
+                    updateActiveProfile({ ...activeProfile, imageModel: e.target.value })
+                  }
+                  className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-100 outline-none focus:border-violet-500"
+                />
+              )}
+            </div>
+
+            {/* Preset Restorasi */}
+            <div>
+              <label className="mb-1.5 block text-xs text-zinc-400">Preset Restorasi</label>
+              <div className="grid grid-cols-2 gap-2">
+                {UPSCALE_PRESETS.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => setUpscalePreset(p.id)}
+                    className={`rounded-xl border p-2 text-left transition ${
+                      upscalePreset === p.id
+                        ? 'border-violet-500 bg-violet-500/15 text-white'
+                        : 'border-zinc-800 bg-zinc-950/60 text-zinc-400 hover:border-zinc-700'
+                    }`}
+                  >
+                    <div className="text-xs font-semibold">{p.label}</div>
+                    <div className="text-[10px] opacity-80">{p.desc}</div>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Target Resolution */}
+            <div>
+              <label className="mb-1.5 block text-xs text-zinc-400">Target Resolusi</label>
+              <div className="grid grid-cols-3 gap-2">
+                {(['1K', '2K', '4K'] as const).map((resOpt) => (
+                  <button
+                    key={resOpt}
+                    type="button"
+                    onClick={() => setUpscaleResolution(resOpt)}
+                    className={`rounded-xl border py-2 text-xs font-semibold transition ${
+                      upscaleResolution === resOpt
+                        ? 'border-violet-500 bg-violet-600 text-white'
+                        : 'border-zinc-800 bg-zinc-950/60 text-zinc-300 hover:border-zinc-700'
+                    }`}
+                  >
+                    {resOpt === '2K' ? '2K (HD)' : resOpt === '4K' ? '4K (UHD)' : '1K'}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs text-zinc-400">
+                Instruksi Tambahan (Opsional)
+              </label>
+              <input
+                type="text"
+                value={upscaleInstruction}
+                onChange={(e) => setUpscaleInstruction(e.target.value)}
+                placeholder="Contoh: pertahankan warna asli, fokus tajamkan tulisan..."
+                className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-violet-500"
+              />
+            </div>
+
+            {upscaleError && (
+              <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-200">
+                {upscaleError}
+              </div>
+            )}
+
+            <div className="flex gap-2">
+              <button
+                type="button"
+                disabled={upscaling || !upscaleSourceBlob}
+                onClick={handleRunByokUpscale}
+                className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-violet-600 to-fuchsia-600 px-4 py-3 text-sm font-semibold text-white shadow-lg shadow-violet-600/20 transition hover:brightness-110 disabled:opacity-50"
+              >
+                {upscaling ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    Memproses BYOK HD...
+                  </>
+                ) : (
+                  <>
+                    <Wand2 className="h-4 w-4" />
+                    Upscale dengan BYOK
+                  </>
+                )}
+              </button>
+              {upscaling && (
+                <button
+                  type="button"
+                  onClick={() => upscaleAbortRef.current?.abort()}
+                  className="inline-flex items-center gap-1 rounded-xl border border-rose-500/40 bg-rose-500/15 px-3 py-3 text-xs font-semibold text-rose-200"
+                >
+                  <Square className="h-3.5 w-3.5 fill-current" />
+                  Batal
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Right Preview / Comparison */}
+          <div className="space-y-3 lg:col-span-7">
+            {!upscaleBeforeUrl ? (
+              <div className="flex min-h-[360px] flex-col items-center justify-center rounded-2xl border border-zinc-800 bg-zinc-900/40 p-6 text-center">
+                <Wand2 className="mb-3 h-8 w-8 text-violet-400/70" />
+                <p className="text-sm font-medium text-zinc-300">Upscale AI via BYOK Key</p>
+                <p className="mt-1 max-w-md text-xs text-zinc-500">
+                  Upload gambar di sebelah kiri atau klik <strong>Upscale BYOK</strong> pada hasil Generate / Galeri untuk meningkatkan resolusi via Agnes AI, Gemini, atau OpenAI.
+                </p>
+              </div>
+            ) : (
+              <>
+                <BeforeAfterSlider
+                  beforeUrl={upscaleBeforeUrl}
+                  afterUrl={upscaleAfterUrl}
+                  beforeLabel={
+                    upscaleSourceDims
+                      ? `Asli (${upscaleSourceDims.w}×${upscaleSourceDims.h})`
+                      : 'Asli'
+                  }
+                  afterLabel={
+                    upscaleAfterDims
+                      ? `BYOK HD (${upscaleAfterDims.w}×${upscaleAfterDims.h})`
+                      : 'Hasil BYOK HD'
+                  }
+                />
+
+                {upscaleAfterUrl && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-zinc-800 bg-zinc-900/70 p-3">
+                    <span className="truncate font-mono text-[11px] text-zinc-400">
+                      {upscaleUsedMode}
+                      {upscaleAfterDims
+                        ? ` • ${upscaleAfterDims.w}×${upscaleAfterDims.h}`
+                        : ''}
+                    </span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={downloadUpscaledByok}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-violet-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-violet-500"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        Unduh HD
+                      </button>
+                      {upscaleAfterBlob && (
                         <button
                           type="button"
-                          onClick={() => onSendToUpscaler(card.blob!, card.title)}
-                          className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg bg-violet-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-violet-500"
+                          onClick={() => onSendToUpscaler(upscaleAfterBlob, upscaleSourceName)}
+                          className="inline-flex items-center gap-1 rounded-xl border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700"
                         >
                           <ArrowUpRight className="h-3.5 w-3.5" />
-                          HD-kan di Upscaler
+                          Upscaler Lokal
                         </button>
                       )}
-                      {card.url && (
-                        <button
-                          type="button"
-                          onClick={() => downloadCard(card, false)}
-                          className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-800 px-2.5 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700"
-                        >
-                          <Download className="h-3.5 w-3.5" />
-                          PNG
-                        </button>
-                      )}
-                      {card.remoteUrl && !card.blob && (
+                      {upscaleAfterRemoteUrl && !upscaleAfterBlob && (
                         <a
-                          href={card.remoteUrl}
+                          href={upscaleAfterRemoteUrl}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-800 px-2.5 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700"
+                          className="inline-flex items-center gap-1 rounded-xl border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700"
                         >
                           <ExternalLink className="h-3.5 w-3.5" />
                           Buka URL
                         </a>
                       )}
-                      {card.svgMarkup && (
-                        <button
-                          type="button"
-                          onClick={() => downloadCard(card, true)}
-                          className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/10 px-2.5 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20"
-                        >
-                          SVG
-                        </button>
-                      )}
                     </div>
                   </div>
-                </div>
-              )
-            })}
+                )}
+              </>
+            )}
           </div>
-        )}
-      </div>
+        </div>
+      )}
+
+      {/* SUB-TAB 3: AGNES SYS1 DECISION */}
+      {studioTab === 'sys1' && (
+        <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+          <div className="space-y-3 rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4 lg:col-span-5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-zinc-200">Agnes Sys1 Decision</span>
+              <span className="rounded bg-zinc-950 px-2 py-0.5 font-mono text-[10px] text-amber-300">
+                POST /v1/systemone
+              </span>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs text-zinc-400">Model Decision</label>
+              <input
+                type="text"
+                value={decisionModel}
+                onChange={(e) => setDecisionModel(e.target.value)}
+                className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-100 outline-none focus:border-amber-500"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs text-zinc-400">State / Konteks</label>
+              <textarea
+                rows={3}
+                value={sys1State}
+                onChange={(e) => setSys1State(e.target.value)}
+                placeholder="Contoh: User mengunggah foto buram dan ingin hasil lebih tajam untuk cetak..."
+                className="w-full rounded-xl border border-zinc-700 bg-zinc-950 p-3 text-xs text-zinc-100 outline-none focus:border-amber-500"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs text-zinc-400">Questions Schema (JSON)</label>
+              <textarea
+                rows={7}
+                value={sys1QuestionsJson}
+                onChange={(e) => setSys1QuestionsJson(e.target.value)}
+                className="w-full rounded-xl border border-zinc-700 bg-zinc-950 p-2.5 font-mono text-[11px] text-zinc-200 outline-none focus:border-amber-500"
+              />
+            </div>
+
+            {sys1Error && (
+              <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-200">
+                {sys1Error}
+              </div>
+            )}
+
+            <button
+              type="button"
+              disabled={sys1Running}
+              onClick={handleRunSys1}
+              className="flex w-full items-center justify-center gap-2 rounded-xl bg-amber-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-amber-500 disabled:opacity-50"
+            >
+              {sys1Running ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Mengevaluasi...
+                </>
+              ) : (
+                <>
+                  <BrainCircuit className="h-4 w-4" />
+                  Evaluasi Decision Sys1
+                </>
+              )}
+            </button>
+          </div>
+
+          <div className="space-y-3 lg:col-span-7">
+            {sys1Results.length === 0 ? (
+              <div className="flex min-h-[320px] flex-col items-center justify-center rounded-2xl border border-zinc-800 bg-zinc-900/40 p-6 text-center">
+                <BrainCircuit className="mb-3 h-8 w-8 text-amber-400/70" />
+                <p className="text-sm font-medium text-zinc-300">Agnes Sys1 Decision</p>
+                <p className="mt-1 max-w-md text-xs text-zinc-500">
+                  Evaluasi kondisi dan dapatkan keputusan terstruktur dari endpoint <span className="font-mono">/v1/systemone</span>.
+                </p>
+              </div>
+            ) : (
+              sys1Results.map((item) => (
+                <div
+                  key={item.id}
+                  className="space-y-3 rounded-2xl border border-amber-500/30 bg-zinc-900/80 p-4"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-xs font-semibold text-amber-300">
+                      {item.model}
+                    </span>
+                    <span className="truncate text-[11px] text-zinc-400">{item.title}</span>
+                  </div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    {Object.entries(item.answers).map(([k, v]) => (
+                      <div
+                        key={k}
+                        className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-2.5"
+                      >
+                        <div className="font-mono text-[11px] font-semibold text-zinc-300">
+                          {k}
+                        </div>
+                        <pre className="mt-1 whitespace-pre-wrap font-mono text-[11px] text-amber-200">
+                          {JSON.stringify(v, null, 2)}
+                        </pre>
+                      </div>
+                    ))}
+                  </div>
+                  <details className="text-[11px] text-zinc-400">
+                    <summary className="cursor-pointer hover:text-zinc-200">
+                      JSON Lengkap
+                    </summary>
+                    <pre className="mt-2 max-h-48 overflow-auto rounded-lg bg-zinc-950 p-2 font-mono text-[10px] text-zinc-300">
+                      {JSON.stringify(item.raw, null, 2)}
+                    </pre>
+                  </details>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* SUB-TAB 4: API & MODEL SETTINGS (INLINE) */}
+      {studioTab === 'settings' && (
+        <ByokApiSettingsPanel
+          profiles={profiles}
+          activeId={activeProfile.id}
+          tokenScope={tokenScope}
+          onSave={onSaveProfiles}
+          onModelsRefreshed={(models) => {
+            setAvailableModels(models)
+            setModelSourceNote(`Live (${models.length})`)
+          }}
+        />
+      )}
     </div>
   )
 }

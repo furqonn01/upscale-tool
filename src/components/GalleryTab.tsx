@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { ArrowUpRight, Download, FolderHeart, Trash2 } from 'lucide-react'
+import { ArrowUpRight, Download, FolderHeart, Trash2, Wand2 } from 'lucide-react'
 import type { GalleryItem } from '../types'
 import { formatBytes } from '../utils/device'
 import { clearGalleryItems, deleteGalleryItem, listGalleryItems } from '../utils/storage'
@@ -8,13 +8,18 @@ import { YouTubeVideoPlayer } from './YouTubeVideoPlayer'
 interface GalleryTabProps {
   refreshSignal: number
   onSendToUpscaler: (blob: Blob, title: string) => void
+  onSendToByokUpscaler?: (blob: Blob, title: string) => void
 }
 
 interface GalleryViewItem extends GalleryItem {
   objectUrl: string
 }
 
-export function GalleryTab({ refreshSignal, onSendToUpscaler }: GalleryTabProps) {
+export function GalleryTab({
+  refreshSignal,
+  onSendToUpscaler,
+  onSendToByokUpscaler,
+}: GalleryTabProps) {
   const [items, setItems] = useState<GalleryViewItem[]>([])
   const [filter, setFilter] = useState<'all' | 'photo' | 'video' | 'generated'>('all')
 
@@ -166,14 +171,27 @@ export function GalleryTab({ refreshSignal, onSendToUpscaler }: GalleryTabProps)
 
                 <div className="flex items-center gap-1.5 pt-1">
                   {item.kind !== 'upscale-video' && item.kind !== 'generated-video' && (
-                    <button
-                      type="button"
-                      onClick={() => onSendToUpscaler(item.blob, item.title)}
-                      className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg bg-violet-600/90 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-violet-500"
-                    >
-                      <ArrowUpRight className="h-3.5 w-3.5" />
-                      Upscale
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => onSendToUpscaler(item.blob, item.title)}
+                        className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg bg-violet-600/90 px-2 py-1.5 text-xs font-medium text-white hover:bg-violet-500"
+                      >
+                        <ArrowUpRight className="h-3.5 w-3.5" />
+                        Upscale
+                      </button>
+                      {onSendToByokUpscaler && (
+                        <button
+                          type="button"
+                          onClick={() => onSendToByokUpscaler(item.blob, item.title)}
+                          className="inline-flex items-center justify-center gap-1 rounded-lg border border-violet-500/40 bg-violet-500/15 px-2 py-1.5 text-xs font-medium text-violet-200 hover:bg-violet-500/25"
+                          title="Upscale menggunakan BYOK Key"
+                        >
+                          <Wand2 className="h-3.5 w-3.5" />
+                          BYOK
+                        </button>
+                      )}
+                    </>
                   )}
                   <button
                     type="button"

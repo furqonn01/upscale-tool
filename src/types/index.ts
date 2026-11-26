@@ -70,6 +70,8 @@ export type ApiProviderKind = 'agnes' | '9router' | 'openai-compatible' | 'gemin
 
 export type AgnesTextEndpoint = 'chat-completions' | 'responses' | 'messages'
 export type ModelCategory = 'image' | 'video' | 'text' | 'decision' | 'other'
+export type ByokUpscalePreset = 'hd-general' | 'portrait' | 'anime' | 'text-product'
+export type ByokUpscaleResolution = '1K' | '2K' | '4K'
 
 export interface ApiModelInfo {
   id: string

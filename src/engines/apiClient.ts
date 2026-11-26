@@ -2,6 +2,8 @@ import type {
   AgnesTextEndpoint,
   ApiModelInfo,
   ApiProfile,
+  ByokUpscalePreset,
+  ByokUpscaleResolution,
   ModelCategory,
 } from '../types'
 import { loadCachedModels, saveCachedModels } from '../utils/storage'
@@ -1147,111 +1149,453 @@ export async function generateImageWithProfile(
         stream: false,
       }),
     })
-    if (!chatRes.ok) {
-      const errTxt = await chatRes.text()
-      throw new Error(
-        `Endpoint /chat/completions error (${chatRes.status}): ${errTxt.slice(0, 220)}${imagesApiNote ? ` | Sebelumnya ${imagesApiNote}` : ''}`
-      )
-    }
-
-    interface ChatPart {
-      type?: string
-      text?: string
-      image_url?: { url?: string } | string
-      url?: string
-      b64_json?: string
-      inlineData?: { data?: string; mimeType?: string }
-      source?: { data?: string; media_type?: string }
-    }
-
-    const chatJson = await parseFlexibleJson<{
-      choices?: Array<{
-        message?: {
-          content?: string | ChatPart[]
-          images?: Array<{ image_url?: { url?: string }; url?: string; b64_json?: string } | string>
-        }
-      }>
-    }>(chatRes)
-
-    const msg = chatJson.choices?.[0]?.message
-    const firstImgItem = msg?.images?.[0]
-    if (typeof firstImgItem === 'string') {
-      const blob = await dataUrlOrRemoteToBlob(firstImgItem, options.signal)
-      return { blob, mimeType: blob.type || 'image/png', usedMode: 'Chat Multimodal' }
-    }
-    if (firstImgItem?.b64_json) {
-      return {
-        blob: base64ToBlob(firstImgItem.b64_json, 'image/png'),
-        mimeType: 'image/png',
-        usedMode: 'Chat Multimodal',
-      }
-    }
-    const inlineImgUrl = firstImgItem?.image_url?.url || firstImgItem?.url
-    if (inlineImgUrl) {
-      const blob = await dataUrlOrRemoteToBlob(inlineImgUrl, options.signal)
-      return { blob, mimeType: blob.type || 'image/png', usedMode: 'Chat Multimodal' }
-    }
-
-    let textContent = ''
-    if (Array.isArray(msg?.content)) {
-      for (const part of msg.content) {
-        if (part.inlineData?.data) {
-          const mime = part.inlineData.mimeType || 'image/png'
-          return {
-            blob: base64ToBlob(part.inlineData.data, mime),
-            mimeType: mime,
-            usedMode: 'Chat InlineData',
-          }
-        }
-        if (part.source?.data) {
-          const mime = part.source.media_type || 'image/png'
-          return {
-            blob: base64ToBlob(part.source.data, mime),
-            mimeType: mime,
-            usedMode: 'Chat Source',
-          }
-        }
-        if (part.b64_json) {
-          return {
-            blob: base64ToBlob(part.b64_json, 'image/png'),
-            mimeType: 'image/png',
-            usedMode: 'Chat Base64',
-          }
-        }
-        const partUrl =
-          typeof part.image_url === 'string'
-            ? part.image_url
-            : part.image_url?.url || part.url
-        if (partUrl) {
-          const blob = await dataUrlOrRemoteToBlob(partUrl, options.signal)
-          return { blob, mimeType: blob.type || 'image/png', usedMode: 'Chat Content Image' }
-        }
-        if (part.text) textContent += `${part.text}\n`
-      }
-    } else if (typeof msg?.content === 'string') {
-      textContent = msg.content
-    }
-
-    const dataUrlMatch = textContent.match(/data:image\/[a-zA-Z0-9+.-]+;base64,[A-Za-z0-9+/=]+/)
-    if (dataUrlMatch) {
-      const blob = await dataUrlOrRemoteToBlob(dataUrlMatch[0], options.signal)
-      return { blob, mimeType: blob.type || 'image/png', usedMode: 'Chat Base64' }
-    }
-
-    const mdUrlMatch = textContent.match(/!\[[^\]]*\]\((https?:\/\/[^)\s]+)\)/)
-    const rawUrlMatch = textContent.match(
-      /https?:\/\/[^\s"'<>]+\.(?:png|jpe?g|webp)(?:\?[^\s"'<>]*)?/i
+    return await extractImageFromChatResponse(
+      chatRes,
+      imageModel,
+      imagesApiNote,
+      options.signal
     )
-    const imgUrl = mdUrlMatch?.[1] || rawUrlMatch?.[0]
-    if (imgUrl) {
-      const blob = await dataUrlOrRemoteToBlob(imgUrl, options.signal)
-      return { blob, mimeType: blob.type || 'image/png', usedMode: 'Chat Image URL' }
-    }
+  } catch (err) {
+    throw new Error(buildErrorMessage(err, baseUrl))
+  }
+}
 
-    const replyPreview = textContent.trim().slice(0, 140)
+async function extractImageFromChatResponse(
+  chatRes: Response,
+  imageModel: string,
+  extraNote: string,
+  signal?: AbortSignal
+): Promise<ImageGenerationResult> {
+  if (!chatRes.ok) {
+    const errTxt = await chatRes.text()
     throw new Error(
-      `Model "${imageModel}" tidak mengembalikan file gambar. Pastikan memakai model Image Generator (misal agnes-image-2.1-flash / dall-e-3 / gpt-image-1) dengan endpoint /v1/images/generations.${imagesApiNote ? ` [Info ${imagesApiNote}]` : ''}${replyPreview ? ` [Balasan model: "${replyPreview}"]` : ''}`
+      `Endpoint /chat/completions error (${chatRes.status}): ${errTxt.slice(0, 220)}${extraNote ? ` | Sebelumnya ${extraNote}` : ''}`
     )
+  }
+
+  interface ChatPart {
+    type?: string
+    text?: string
+    image_url?: { url?: string } | string
+    url?: string
+    b64_json?: string
+    inlineData?: { data?: string; mimeType?: string }
+    source?: { data?: string; media_type?: string }
+  }
+
+  const chatJson = await parseFlexibleJson<{
+    choices?: Array<{
+      message?: {
+        content?: string | ChatPart[]
+        images?: Array<{ image_url?: { url?: string }; url?: string; b64_json?: string } | string>
+      }
+    }>
+  }>(chatRes)
+
+  const msg = chatJson.choices?.[0]?.message
+  const firstImgItem = msg?.images?.[0]
+  if (typeof firstImgItem === 'string') {
+    const blob = await dataUrlOrRemoteToBlob(firstImgItem, signal)
+    return { blob, mimeType: blob.type || 'image/png', usedMode: 'Chat Multimodal' }
+  }
+  if (firstImgItem?.b64_json) {
+    return {
+      blob: base64ToBlob(firstImgItem.b64_json, 'image/png'),
+      mimeType: 'image/png',
+      usedMode: 'Chat Multimodal',
+    }
+  }
+  const inlineImgUrl = firstImgItem?.image_url?.url || firstImgItem?.url
+  if (inlineImgUrl) {
+    const blob = await dataUrlOrRemoteToBlob(inlineImgUrl, signal)
+    return { blob, mimeType: blob.type || 'image/png', usedMode: 'Chat Multimodal' }
+  }
+
+  let textContent = ''
+  if (Array.isArray(msg?.content)) {
+    for (const part of msg.content) {
+      if (part.inlineData?.data) {
+        const mime = part.inlineData.mimeType || 'image/png'
+        return {
+          blob: base64ToBlob(part.inlineData.data, mime),
+          mimeType: mime,
+          usedMode: 'Chat InlineData',
+        }
+      }
+      if (part.source?.data) {
+        const mime = part.source.media_type || 'image/png'
+        return {
+          blob: base64ToBlob(part.source.data, mime),
+          mimeType: mime,
+          usedMode: 'Chat Source',
+        }
+      }
+      if (part.b64_json) {
+        return {
+          blob: base64ToBlob(part.b64_json, 'image/png'),
+          mimeType: 'image/png',
+          usedMode: 'Chat Base64',
+        }
+      }
+      const partUrl =
+        typeof part.image_url === 'string'
+          ? part.image_url
+          : part.image_url?.url || part.url
+      if (partUrl) {
+        const blob = await dataUrlOrRemoteToBlob(partUrl, signal)
+        return { blob, mimeType: blob.type || 'image/png', usedMode: 'Chat Content Image' }
+      }
+      if (part.text) textContent += `${part.text}\n`
+    }
+  } else if (typeof msg?.content === 'string') {
+    textContent = msg.content
+  }
+
+  const dataUrlMatch = textContent.match(/data:image\/[a-zA-Z0-9+.-]+;base64,[A-Za-z0-9+/=]+/)
+  if (dataUrlMatch) {
+    const blob = await dataUrlOrRemoteToBlob(dataUrlMatch[0], signal)
+    return { blob, mimeType: blob.type || 'image/png', usedMode: 'Chat Base64' }
+  }
+
+  const mdUrlMatch = textContent.match(/!\[[^\]]*\]\((https?:\/\/[^)\s]+)\)/)
+  const rawUrlMatch = textContent.match(
+    /https?:\/\/[^\s"'<>]+\.(?:png|jpe?g|webp)(?:\?[^\s"'<>]*)?/i
+  )
+  const imgUrl = mdUrlMatch?.[1] || rawUrlMatch?.[0]
+  if (imgUrl) {
+    const blob = await dataUrlOrRemoteToBlob(imgUrl, signal)
+    return { blob, mimeType: blob.type || 'image/png', usedMode: 'Chat Image URL' }
+  }
+
+  const replyPreview = textContent.trim().slice(0, 140)
+  throw new Error(
+    `Model "${imageModel}" tidak mengembalikan file gambar. Pastikan memakai model Image Generator (misal agnes-image-2.1-flash / dall-e-3 / gpt-image-1).${extraNote ? ` [Info ${extraNote}]` : ''}${replyPreview ? ` [Balasan model: "${replyPreview}"]` : ''}`
+  )
+}
+
+const BYOK_UPSCALE_PRESETS: Record<ByokUpscalePreset, string> = {
+  'hd-general':
+    'Upscale and restore this image to ultra-crisp high definition. Remove JPEG compression artifacts, blur, and noise while strictly preserving the exact subject, composition, pose, colors, and details.',
+  portrait:
+    'Upscale and enhance this portrait photo to crisp high definition. Restore natural skin texture, sharp eyes, eyelashes, and hair strands while strictly preserving facial identity, expression, lighting, and background.',
+  anime:
+    'Upscale this anime/illustration artwork to crisp high definition. Clean up compression artifacts and jagged edges into razor-sharp line art and vibrant smooth shading without altering character design or composition.',
+  'text-product':
+    'Upscale and sharpen this photo/product/document to ultra-clear high definition. Make edges, logos, textures, and text crisp and legible while strictly keeping original layout, typography, and colors.',
+}
+
+async function prepareImageForApi(
+  sourceBlob: Blob,
+  maxSide = 1536
+): Promise<{
+  dataUrl: string
+  base64: string
+  mimeType: string
+  width: number
+  height: number
+  pixelSize: '1024x1024' | '1024x768' | '768x1024'
+  uploadBlob: Blob
+}> {
+  const objectUrl = URL.createObjectURL(sourceBlob)
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image()
+      el.onload = () => resolve(el)
+      el.onerror = () => reject(new Error('Gagal membaca file gambar untuk upscale BYOK'))
+      el.src = objectUrl
+    })
+
+    const origW = img.naturalWidth || img.width || 512
+    const origH = img.naturalHeight || img.height || 512
+    const scale = Math.min(1, maxSide / Math.max(origW, origH))
+    const width = Math.max(1, Math.round(origW * scale))
+    const height = Math.max(1, Math.round(origH * scale))
+
+    const canvas = document.createElement('canvas')
+    canvas.width = width
+    canvas.height = height
+    const ctx = canvas.getContext('2d')
+    if (!ctx) throw new Error('Canvas 2D gagal dibuat')
+    ctx.drawImage(img, 0, 0, width, height)
+
+    const usePng = sourceBlob.type === 'image/png' && Math.max(width, height) <= 1024
+    const mimeType = usePng ? 'image/png' : 'image/jpeg'
+    const dataUrl = canvas.toDataURL(mimeType, usePng ? undefined : 0.92)
+    const commaIdx = dataUrl.indexOf(',')
+    const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl
+
+    const uploadBlob = await new Promise<Blob>((resolve) => {
+      canvas.toBlob(
+        (b) => resolve(b || sourceBlob),
+        mimeType,
+        usePng ? undefined : 0.92
+      )
+    })
+
+    const ratio = origW / Math.max(1, origH)
+    const pixelSize: '1024x1024' | '1024x768' | '768x1024' =
+      ratio > 1.15 ? '1024x768' : ratio < 0.85 ? '768x1024' : '1024x1024'
+
+    return { dataUrl, base64, mimeType, width, height, pixelSize, uploadBlob }
+  } finally {
+    URL.revokeObjectURL(objectUrl)
+  }
+}
+
+async function resolveImageResponse(
+  res: Response,
+  usedMode: string,
+  signal?: AbortSignal
+): Promise<ImageGenerationResult> {
+  const data = await parseFlexibleJson<unknown>(res)
+  const candidate = extractImageCandidate(data)
+  if (candidate.b64) {
+    const blob = base64ToBlob(candidate.b64, 'image/png')
+    return {
+      blob,
+      mimeType: blob.type || 'image/png',
+      usedMode,
+    }
+  }
+  if (candidate.url) {
+    try {
+      const blob = await dataUrlOrRemoteToBlob(candidate.url, signal)
+      return {
+        blob,
+        mimeType: blob.type || 'image/png',
+        usedMode,
+      }
+    } catch {
+      if (!candidate.url.startsWith('data:')) {
+        return {
+          blob: null,
+          remoteUrl: candidate.url,
+          mimeType: 'image/png',
+          usedMode,
+        }
+      }
+    }
+  }
+  throw new Error(
+    `Endpoint ${usedMode} merespons sukses tetapi tidak berisi gambar hasil.`
+  )
+}
+
+export async function upscaleImageWithProfile(
+  profile: ApiProfile,
+  sourceBlob: Blob,
+  options: {
+    preset: ByokUpscalePreset
+    resolution: ByokUpscaleResolution
+    customInstruction?: string
+    model?: string
+    signal?: AbortSignal
+  }
+): Promise<ImageGenerationResult> {
+  const baseUrl = normalizeProviderBaseUrl(profile.baseUrl, profile.kind)
+  if (!baseUrl) throw new Error('Base URL belum diisi di pengaturan API & Model')
+
+  const agnes = isAgnesProvider(profile)
+  const imageModel = (
+    options.model ||
+    profile.imageModel ||
+    (agnes
+      ? 'agnes-image-2.1-flash'
+      : profile.kind === 'gemini'
+        ? 'gemini-2.0-flash-preview-image-generation'
+        : 'gpt-image-1')
+  ).trim()
+
+  const modelCategory = categorizeModel(imageModel)
+  if (modelCategory === 'video' || modelCategory === 'decision') {
+    throw new Error(
+      `Model "${imageModel}" adalah model ${modelCategory}, bukan model gambar. Pilih model Image (misal agnes-image-2.1-flash / gemini-2.0-flash-preview-image-generation / gpt-image-1).`
+    )
+  }
+
+  const basePrompt = BYOK_UPSCALE_PRESETS[options.preset]
+  const upscalePrompt = options.customInstruction?.trim()
+    ? `${basePrompt} Target quality: ${options.resolution}. Additional instruction: ${options.customInstruction.trim()}`
+    : `${basePrompt} Target quality: ${options.resolution}.`
+
+  try {
+    const prepared = await prepareImageForApi(sourceBlob)
+
+    // 1. Gemini Native Image-to-Image Upscale
+    if (profile.kind === 'gemini' || profile.imageEndpointMode === 'gemini-native') {
+      if (!profile.apiKey.trim()) throw new Error('API Key Gemini belum diisi')
+      const { response: res } = await smartFetch(
+        `${baseUrl}/models/${encodeURIComponent(imageModel)}:generateContent?key=${encodeURIComponent(profile.apiKey.trim())}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: options.signal,
+          timeoutMs: 90_000,
+          body: JSON.stringify({
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  { inlineData: { mimeType: prepared.mimeType, data: prepared.base64 } },
+                  { text: upscalePrompt },
+                ],
+              },
+            ],
+            generationConfig: {
+              responseModalities: ['TEXT', 'IMAGE'],
+            },
+          }),
+        }
+      )
+      if (!res.ok) {
+        const txt = await res.text()
+        throw new Error(`Gemini Upscale error (${res.status}): ${txt.slice(0, 240)}`)
+      }
+      const data = await parseFlexibleJson<{
+        candidates?: Array<{
+          content?: { parts?: Array<{ inlineData?: { data: string; mimeType?: string } }> }
+        }>
+      }>(res)
+      const imgPart = (data.candidates?.[0]?.content?.parts || []).find((p) => p.inlineData?.data)
+      if (!imgPart?.inlineData?.data) {
+        throw new Error('Model Gemini tidak mengembalikan gambar hasil upscale.')
+      }
+      const mimeType = imgPart.inlineData.mimeType || 'image/png'
+      return {
+        blob: base64ToBlob(imgPart.inlineData.data, mimeType),
+        mimeType,
+        usedMode: 'Gemini Native Upscale',
+      }
+    }
+
+    // 2. Chat Multimodal explicitly selected
+    if (profile.imageEndpointMode === 'chat-multimodal') {
+      const { response: chatRes } = await smartFetch(`${baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: authHeaders(profile.apiKey),
+        signal: options.signal,
+        timeoutMs: 90_000,
+        body: JSON.stringify({
+          model: imageModel,
+          messages: [
+            {
+              role: 'user',
+              content: [
+                { type: 'text', text: upscalePrompt },
+                { type: 'image_url', image_url: { url: prepared.dataUrl } },
+              ],
+            },
+          ],
+          stream: false,
+        }),
+      })
+      return await extractImageFromChatResponse(chatRes, imageModel, '', options.signal)
+    }
+
+    // 3. Agnes AI (/v1/images/generations with image / extra_body.image)
+    if (agnes) {
+      const postAgnes = (bodyObj: Record<string, unknown>) =>
+        smartFetch(`${baseUrl}/images/generations`, {
+          method: 'POST',
+          headers: authHeaders(profile.apiKey),
+          signal: options.signal,
+          timeoutMs: 90_000,
+          body: JSON.stringify(bodyObj),
+        })
+
+      let { response: res } = await postAgnes({
+        model: imageModel,
+        prompt: upscalePrompt,
+        size: options.resolution,
+        image: [prepared.dataUrl],
+      })
+
+      if (!res.ok && (res.status === 400 || res.status === 422)) {
+        res = (
+          await postAgnes({
+            model: imageModel,
+            prompt: upscalePrompt,
+            size: prepared.pixelSize,
+            extra_body: { image: [prepared.dataUrl] },
+          })
+        ).response
+      }
+      if (!res.ok && (res.status === 400 || res.status === 422)) {
+        res = (
+          await postAgnes({
+            model: imageModel,
+            prompt: upscalePrompt,
+            image: [prepared.dataUrl],
+          })
+        ).response
+      }
+
+      if (!res.ok) {
+        const txt = await res.text()
+        throw new Error(`Agnes Upscale error (${res.status}): ${txt.slice(0, 240)}`)
+      }
+
+      return await resolveImageResponse(res, 'Agnes Image Upscale', options.signal)
+    }
+
+    // 4. OpenAI-Compatible / 9Router: try multipart /images/edits then JSON /images/generations
+    let editsRes: Response | null = null
+    try {
+      const formData = new FormData()
+      formData.append(
+        'image',
+        prepared.uploadBlob,
+        prepared.mimeType === 'image/png' ? 'source.png' : 'source.jpg'
+      )
+      formData.append('model', imageModel)
+      formData.append('prompt', upscalePrompt)
+      formData.append('size', prepared.pixelSize)
+
+      const headers: Record<string, string> = {}
+      if (profile.apiKey.trim()) {
+        headers['Authorization'] = `Bearer ${profile.apiKey.trim()}`
+      }
+      editsRes = await fetch(`${baseUrl}/images/edits`, {
+        method: 'POST',
+        headers,
+        body: formData,
+        signal: options.signal,
+      })
+    } catch {
+      editsRes = null
+    }
+
+    if (editsRes && editsRes.ok) {
+      return await resolveImageResponse(editsRes, '/v1/images/edits', options.signal)
+    }
+
+    if (editsRes && editsRes.status !== 404 && editsRes.status !== 405 && editsRes.status !== 501) {
+      const errTxt = await editsRes.text().catch(() => '')
+      // Try JSON fallback only on 400/422/415; auth errors fail immediately
+      if (editsRes.status === 401 || editsRes.status === 403) {
+        throw new Error(`Images Edits error (${editsRes.status}): ${errTxt.slice(0, 220)}`)
+      }
+    }
+
+    const { response: genRes } = await smartFetch(`${baseUrl}/images/generations`, {
+      method: 'POST',
+      headers: authHeaders(profile.apiKey),
+      signal: options.signal,
+      timeoutMs: 90_000,
+      body: JSON.stringify({
+        model: imageModel,
+        prompt: upscalePrompt,
+        size: prepared.pixelSize,
+        image: [prepared.dataUrl],
+      }),
+    })
+
+    if (!genRes.ok) {
+      const txt = await genRes.text()
+      throw new Error(`BYOK Upscale error (${genRes.status}): ${txt.slice(0, 240)}`)
+    }
+
+    return await resolveImageResponse(genRes, '/v1/images/generations', options.signal)
   } catch (err) {
     throw new Error(buildErrorMessage(err, baseUrl))
   }
@@ -1288,6 +1632,10 @@ export async function generateVideoWithProfile(
   prompt: string,
   options: {
     model?: string
+    mode?: 'text' | 'keyframe' | 'reference'
+    firstFrame?: Blob | null
+    lastFrame?: Blob | null
+    referenceImages?: Blob[]
     seconds: '5' | '10'
     aspectRatio: '16:9' | '9:16' | '1:1'
     resolution: '720P' | '1080P'
@@ -1299,16 +1647,41 @@ export async function generateVideoWithProfile(
   if (!baseUrl) throw new Error('Base URL belum diisi di Pengaturan API Key')
 
   const model = (options.model || profile.videoModel || 'agnes-video-2.5').trim()
+  const videoMode = options.mode ?? 'text'
+
+  if (videoMode === 'keyframe' && !options.firstFrame && !options.lastFrame) {
+    throw new Error('Mode keyframe membutuhkan minimal gambar First Frame atau Last Frame.')
+  }
+  if (videoMode === 'reference' && (!options.referenceImages || options.referenceImages.length === 0)) {
+    throw new Error('Mode reference membutuhkan minimal 1 gambar referensi.')
+  }
 
   try {
-    options.onProgress?.(`Mengirim tugas video ke ${model}...`, 5)
+    options.onProgress?.(`Mengirim tugas video (${videoMode}) ke ${model}...`, 5)
 
     const fullPayload: Record<string, unknown> = {
       model,
       prompt,
+      mode: videoMode,
       seconds: options.seconds,
       size: options.resolution,
       aspect_ratio: options.aspectRatio,
+    }
+
+    if (videoMode === 'keyframe') {
+      if (options.firstFrame) {
+        const first = await prepareImageForApi(options.firstFrame)
+        fullPayload.first_frame = first.dataUrl
+      }
+      if (options.lastFrame) {
+        const last = await prepareImageForApi(options.lastFrame)
+        fullPayload.last_frame = last.dataUrl
+      }
+    } else if (videoMode === 'reference' && options.referenceImages) {
+      const preparedRefs = await Promise.all(
+        options.referenceImages.slice(0, 4).map((blob) => prepareImageForApi(blob))
+      )
+      fullPayload.images = preparedRefs.map((p) => p.dataUrl)
     }
 
     const postVideo = (bodyObj: Record<string, unknown>) =>
@@ -1322,13 +1695,37 @@ export async function generateVideoWithProfile(
 
     let { response: createRes } = await postVideo(fullPayload)
     if (!createRes.ok && (createRes.status === 400 || createRes.status === 422)) {
-      createRes = (
-        await postVideo({
-          model,
-          prompt,
-          seconds: options.seconds,
-        })
-      ).response
+      const minimalPayload: Record<string, unknown> = {
+        model,
+        prompt,
+        mode: videoMode,
+        seconds: options.seconds,
+      }
+      if (typeof fullPayload.first_frame === 'string') {
+        minimalPayload.first_frame = fullPayload.first_frame
+      }
+      if (typeof fullPayload.last_frame === 'string') {
+        minimalPayload.last_frame = fullPayload.last_frame
+      }
+      if (Array.isArray(fullPayload.images)) {
+        minimalPayload.images = fullPayload.images
+      }
+      createRes = (await postVideo(minimalPayload)).response
+
+      if (
+        !createRes.ok &&
+        (createRes.status === 400 || createRes.status === 422) &&
+        videoMode === 'text' &&
+        !isAgnesProvider(profile)
+      ) {
+        createRes = (
+          await postVideo({
+            model,
+            prompt,
+            seconds: options.seconds,
+          })
+        ).response
+      }
     }
 
     if (!createRes.ok) {

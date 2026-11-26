@@ -3,11 +3,9 @@ import {
   Film,
   FolderHeart,
   Image as ImageIcon,
-  KeyRound,
   ShieldCheck,
   Sparkles,
 } from 'lucide-react'
-import { ApiSettingsModal } from './components/ApiSettingsModal'
 import { GalleryTab } from './components/GalleryTab'
 import { GeneratorTab } from './components/GeneratorTab'
 import { PhotoUpscalerTab } from './components/PhotoUpscalerTab'
@@ -19,7 +17,7 @@ import { loadApiProfiles, saveApiProfiles } from './utils/storage'
 const TABS: Array<{ id: AppTab; label: string; shortLabel: string; icon: typeof ImageIcon }> = [
   { id: 'photo', label: 'Upscale Foto HD', shortLabel: 'Foto HD', icon: ImageIcon },
   { id: 'video', label: 'Upscale Video HD', shortLabel: 'Video HD', icon: Film },
-  { id: 'generate', label: 'AI Generator (BYOK)', shortLabel: 'Generate', icon: Sparkles },
+  { id: 'generate', label: 'BYOK Studio', shortLabel: 'BYOK', icon: Sparkles },
   { id: 'gallery', label: 'Galeri Lokal', shortLabel: 'Galeri', icon: FolderHeart },
 ]
 
@@ -31,9 +29,13 @@ export function App() {
   const [profiles, setProfiles] = useState<ApiProfile[]>(initialProfiles.profiles)
   const [activeProfileId, setActiveProfileId] = useState<string>(initialProfiles.activeId)
   const [tokenScope, setTokenScope] = useState<TokenStorageScope>(initialProfiles.tokenScope)
-  const [settingsOpen, setSettingsOpen] = useState(false)
   const [galleryRefresh, setGalleryRefresh] = useState(0)
   const [incomingImage, setIncomingImage] = useState<{
+    blob: Blob
+    title: string
+    nonce: number
+  } | null>(null)
+  const [incomingByokImage, setIncomingByokImage] = useState<{
     blob: Blob
     title: string
     nonce: number
@@ -56,6 +58,11 @@ export function App() {
   const handleSendToUpscaler = (blob: Blob, title: string) => {
     setIncomingImage({ blob, title, nonce: Date.now() })
     setActiveTab('photo')
+  }
+
+  const handleSendToByokUpscaler = (blob: Blob, title: string) => {
+    setIncomingByokImage({ blob, title, nonce: Date.now() })
+    setActiveTab('generate')
   }
 
   return (
@@ -101,20 +108,11 @@ export function App() {
             })}
           </nav>
 
-          {/* Device Capability + API Key Button */}
+          {/* Device Capability */}
           <div className="flex items-center gap-2">
             <span className="hidden rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-400 lg:inline-flex">
               {caps.isMobile ? 'HP' : 'Laptop'} • {caps.webgpu ? 'WebGPU' : caps.webgl2 ? 'WebGL2' : 'CPU'}
             </span>
-            <button
-              type="button"
-              onClick={() => setSettingsOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-100 transition hover:border-violet-500 hover:bg-zinc-800"
-            >
-              <KeyRound className="h-3.5 w-3.5 text-violet-400" />
-              <span className="hidden sm:inline">API Key</span>
-              <span className="sm:hidden">API</span>
-            </button>
           </div>
         </div>
       </header>
@@ -140,15 +138,9 @@ export function App() {
           <GeneratorTab
             activeProfile={activeProfile}
             profiles={profiles}
-            onSelectProfile={(id) => handleSaveProfiles(profiles, id, tokenScope)}
-            onUpdateProfile={(updated) =>
-              handleSaveProfiles(
-                profiles.map((p) => (p.id === updated.id ? updated : p)),
-                activeProfile.id,
-                tokenScope
-              )
-            }
-            onOpenSettings={() => setSettingsOpen(true)}
+            tokenScope={tokenScope}
+            incomingByokImage={incomingByokImage}
+            onSaveProfiles={handleSaveProfiles}
             onSendToUpscaler={handleSendToUpscaler}
             onGalleryUpdated={() => setGalleryRefresh((n) => n + 1)}
           />
@@ -158,6 +150,7 @@ export function App() {
           <GalleryTab
             refreshSignal={galleryRefresh}
             onSendToUpscaler={handleSendToUpscaler}
+            onSendToByokUpscaler={handleSendToByokUpscaler}
           />
         </div>
       </main>
@@ -184,17 +177,6 @@ export function App() {
           })}
         </div>
       </nav>
-
-      {settingsOpen && (
-        <ApiSettingsModal
-          open={settingsOpen}
-          profiles={profiles}
-          activeId={activeProfile.id}
-          tokenScope={tokenScope}
-          onClose={() => setSettingsOpen(false)}
-          onSave={handleSaveProfiles}
-        />
-      )}
     </div>
   )
 }
