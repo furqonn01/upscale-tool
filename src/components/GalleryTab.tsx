@@ -68,7 +68,9 @@ export function GalleryTab({
       return (
         item.kind === 'generated-image' ||
         item.kind === 'generated-svg' ||
-        item.kind === 'generated-video'
+        item.kind === 'generated-video' ||
+        // BYOK upscale hasil AI tapi kind-nya upscale-photo -> tetap masuk "Hasil AI"
+        (item.meta?.includes('BYOK') ?? false)
       )
     return true
   })
