@@ -281,6 +281,16 @@ export async function saveGalleryItem(item: GalleryItem): Promise<void> {
   db.close()
 }
 
+// Simpan ke galeri tanpa menelan error: balikin pesan error (mis. kuota IndexedDB habis)
+export async function saveGalleryItemChecked(item: GalleryItem): Promise<string | null> {
+  try {
+    await saveGalleryItem(item)
+    return null
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err)
+  }
+}
+
 export async function listGalleryItems(): Promise<GalleryItem[]> {
   const db = await openGalleryDb()
   const items = await new Promise<GalleryItem[]>((resolve, reject) => {

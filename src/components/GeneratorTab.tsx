@@ -36,11 +36,12 @@ import type {
   ApiProfile,
   ByokUpscalePreset,
   ByokUpscaleResolution,
+  GalleryItem,
   ModelCategory,
   TokenStorageScope,
 } from '../types'
 import { formatBytes } from '../utils/device'
-import { saveGalleryItem } from '../utils/storage'
+import { saveGalleryItemChecked } from '../utils/storage'
 import { BeforeAfterSlider } from './BeforeAfterSlider'
 import { ByokApiSettingsPanel } from './ByokApiSettingsPanel'
 import { YouTubeVideoPlayer } from './YouTubeVideoPlayer'
@@ -132,6 +133,25 @@ function readImageDimensions(blob: Blob): Promise<{ w: number; h: number }> {
     }
     img.src = url
   })
+}
+
+// Simpan hasil ke galeri. Blob kosong (URL provider diblok CORS) -> simpan tautannya saja,
+// dan error kuota/IndexedDB dilaporkan ke UI, bukan ditelan diam-diam.
+async function persistToGallery(
+  item: GalleryItem,
+  onWarn: (msg: string) => void
+): Promise<void> {
+  if (!item.blob && !item.remoteUrl) return
+  const err = await saveGalleryItemChecked(item)
+  if (err) {
+    onWarn(`Hasil tampil, tapi gagal disimpan ke galeri lokal: ${err}`)
+    return
+  }
+  if (!item.blob) {
+    onWarn(
+      'Provider hanya mengembalikan URL gambar (unduhan diblok CORS). Tersimpan sebagai tautan, bukan file lokal.'
+    )
+  }
 }
 
 export function GeneratorTab({
@@ -467,18 +487,20 @@ export function GeneratorTab({
           modeLabel: `${videoModel} (${res.usedMode})`,
         }
         setResults((prev) => [card, ...prev])
-        if (res.blob) {
-          await saveGalleryItem({
+        await persistToGallery(
+          {
             id: card.id,
             kind: 'generated-video',
             title: basePrompt.slice(0, 48),
             createdAt: Date.now(),
             mimeType: res.mimeType,
-            blob: res.blob,
+            blob: res.blob ?? undefined,
+            remoteUrl: res.remoteUrl,
             meta: card.modeLabel,
-          }).catch(() => undefined)
-          onGalleryUpdated()
-        }
+          },
+          (m) => setGenError(m)
+        )
+        onGalleryUpdated()
       } catch (err) {
         setGenError(err instanceof Error ? err.message : 'Gagal generate video')
       } finally {
@@ -518,17 +540,20 @@ export function GeneratorTab({
             modeLabel: `SVG (${activeProfile.textModel})`,
           }
           nextCards.push(card)
-          await saveGalleryItem({
-            id: card.id,
-            kind: 'generated-svg',
-            title: basePrompt.slice(0, 48),
-            createdAt: Date.now(),
-            mimeType: 'image/png',
-            blob: pngBlob,
-            width: w,
-            height: h,
-            meta: card.modeLabel,
-          }).catch(() => undefined)
+          await persistToGallery(
+            {
+              id: card.id,
+              kind: 'generated-svg',
+              title: basePrompt.slice(0, 48),
+              createdAt: Date.now(),
+              mimeType: 'image/png',
+              blob: pngBlob,
+              width: w,
+              height: h,
+              meta: card.modeLabel,
+            },
+            (m) => setGenError(m)
+          )
         } else {
           const res = await generateImageWithProfile(activeProfile, finalPrompt, {
             size,
@@ -546,17 +571,19 @@ export function GeneratorTab({
             modeLabel: `${activeProfile.imageModel} (${res.usedMode})`,
           }
           nextCards.push(card)
-          if (res.blob) {
-            await saveGalleryItem({
+          await persistToGallery(
+            {
               id: card.id,
               kind: 'generated-image',
               title: basePrompt.slice(0, 48),
               createdAt: Date.now(),
               mimeType: res.mimeType,
-              blob: res.blob,
+              blob: res.blob ?? undefined,
+              remoteUrl: res.remoteUrl,
               meta: card.modeLabel,
-            }).catch(() => undefined)
-          }
+            },
+            (m) => setGenError(m)
+          )
         }
       }
 
@@ -603,24 +630,24 @@ export function GeneratorTab({
       setUpscaleAfterRemoteUrl(res.remoteUrl || null)
       setUpscaleUsedMode(`${activeProfile.imageModel} • ${res.usedMode}`)
 
-      if (res.blob) {
-        const dims = await readImageDimensions(res.blob)
-        setUpscaleAfterDims(dims.w > 0 ? dims : null)
-        await saveGalleryItem({
+      const dims = res.blob ? await readImageDimensions(res.blob) : null
+      setUpscaleAfterDims(dims && dims.w > 0 ? dims : null)
+      await persistToGallery(
+        {
           id: `byok-up-${Date.now()}`,
           kind: 'upscale-photo',
           title: `${upscaleSourceName} (BYOK ${upscaleResolution})`,
           createdAt: Date.now(),
           mimeType: res.mimeType,
-          blob: res.blob,
-          width: dims.w || undefined,
-          height: dims.h || undefined,
+          blob: res.blob ?? undefined,
+          remoteUrl: res.remoteUrl,
+          width: dims?.w || undefined,
+          height: dims?.h || undefined,
           meta: `BYOK Upscale (${activeProfile.imageModel})`,
-        }).catch(() => undefined)
-        onGalleryUpdated()
-      } else {
-        setUpscaleAfterDims(null)
-      }
+        },
+        (m) => setUpscaleError(m)
+      )
+      onGalleryUpdated()
     } catch (err) {
       setUpscaleError(err instanceof Error ? err.message : 'Gagal upscale dengan BYOK key')
     } finally {

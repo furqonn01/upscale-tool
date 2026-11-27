@@ -26,7 +26,7 @@ import type {
   RestorationPreset,
 } from '../types'
 import { formatBytes, getPresetSettings } from '../utils/device'
-import { saveGalleryItem } from '../utils/storage'
+import { saveGalleryItemChecked } from '../utils/storage'
 import { BeforeAfterSlider } from './BeforeAfterSlider'
 
 interface PhotoUpscalerTabProps {
@@ -282,7 +282,7 @@ export function PhotoUpscalerTab({
       setAfterDims({ w: width, h: height })
       setProcessInfo(`${engineLabel} • ${elapsedSec}s • ${formatBytes(blob.size)}`)
 
-      await saveGalleryItem({
+      const saveErr = await saveGalleryItemChecked({
         id: `photo-${Date.now()}`,
         kind: 'upscale-photo',
         title: `${sourceName}-HD-${width}x${height}`,
@@ -292,7 +292,8 @@ export function PhotoUpscalerTab({
         width,
         height,
         meta: `${engineLabel} (${elapsedSec}s)`,
-      }).catch(() => undefined)
+      })
+      if (saveErr) setErrorMsg(`Hasil tampil, tapi gagal disimpan ke galeri: ${saveErr}`)
       onGalleryUpdated()
     }
 

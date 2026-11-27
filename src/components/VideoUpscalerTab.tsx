@@ -19,7 +19,7 @@ import type {
   VideoUpscaleOptions,
 } from '../types'
 import { formatBytes } from '../utils/device'
-import { saveGalleryItem } from '../utils/storage'
+import { saveGalleryItemChecked } from '../utils/storage'
 import { YouTubeVideoPlayer } from './YouTubeVideoPlayer'
 
 interface VideoUpscalerTabProps {
@@ -209,7 +209,7 @@ export function VideoUpscalerTab({ caps, onGalleryUpdated }: VideoUpscalerTabPro
       )
 
       const cleanTitle = sourceFile.name.replace(/\.[^.]+$/, '') || 'video'
-      await saveGalleryItem({
+      const saveErr = await saveGalleryItemChecked({
         id: `video-${Date.now()}`,
         kind: 'upscale-video',
         title: `${cleanTitle}-HD-${res.width}x${res.height}`,
@@ -219,7 +219,8 @@ export function VideoUpscalerTab({ caps, onGalleryUpdated }: VideoUpscalerTabPro
         width: res.width,
         height: res.height,
         meta: `${res.providerLabel} (${elapsed}s)`,
-      }).catch(() => undefined)
+      })
+      if (saveErr) setErrorMsg(`Hasil tampil, tapi gagal disimpan ke galeri: ${saveErr}`)
       onGalleryUpdated()
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {

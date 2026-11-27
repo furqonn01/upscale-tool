@@ -31,8 +31,8 @@ export function GalleryTab({
       .then((rows) => {
         if (!active) return
         const mapped = rows.map((r) => {
-          const objectUrl = URL.createObjectURL(r.blob)
-          urlsToRevoke.push(objectUrl)
+          const objectUrl = r.blob ? URL.createObjectURL(r.blob) : r.remoteUrl || ''
+          if (objectUrl.startsWith('blob:')) urlsToRevoke.push(objectUrl)
           return { ...r, objectUrl }
         })
         setItems(mapped)
@@ -76,6 +76,10 @@ export function GalleryTab({
   })
 
   const downloadItem = (item: GalleryViewItem) => {
+    if (!item.blob) {
+      window.open(item.objectUrl, '_blank', 'noopener')
+      return
+    }
     const ext = item.mimeType.includes('mp4')
       ? 'mp4'
       : item.mimeType.includes('webm')
@@ -166,17 +170,18 @@ export function GalleryTab({
                   <div className="truncate text-xs font-semibold text-zinc-100">{item.title}</div>
                   <div className="mt-0.5 text-[11px] text-zinc-400">
                     {item.width && item.height ? `${item.width}×${item.height} • ` : ''}
-                    {formatBytes(item.blob.size)}
+                    {formatBytes(item.blob?.size ?? 0)}
                     {item.meta ? ` • ${item.meta}` : ''}
+                    {!item.blob ? ' • tautan provider (tidak tersimpan lokal)' : ''}
                   </div>
                 </div>
 
                 <div className="flex items-center gap-1.5 pt-1">
-                  {item.kind !== 'upscale-video' && item.kind !== 'generated-video' && (
+                  {item.kind !== 'upscale-video' && item.kind !== 'generated-video' && item.blob && (
                     <>
                       <button
                         type="button"
-                        onClick={() => onSendToUpscaler(item.blob, item.title)}
+                        onClick={() => item.blob && onSendToUpscaler(item.blob, item.title)}
                         className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg bg-violet-600/90 px-2 py-1.5 text-xs font-medium text-white hover:bg-violet-500"
                       >
                         <ArrowUpRight className="h-3.5 w-3.5" />
@@ -185,7 +190,7 @@ export function GalleryTab({
                       {onSendToByokUpscaler && (
                         <button
                           type="button"
-                          onClick={() => onSendToByokUpscaler(item.blob, item.title)}
+                          onClick={() => item.blob && onSendToByokUpscaler?.(item.blob, item.title)}
                           className="inline-flex items-center justify-center gap-1 rounded-lg border border-violet-500/40 bg-violet-500/15 px-2 py-1.5 text-xs font-medium text-violet-200 hover:bg-violet-500/25"
                           title="Upscale menggunakan BYOK Key"
                         >

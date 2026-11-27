@@ -99,7 +99,9 @@ export interface GalleryItem {
   title: string
   createdAt: number
   mimeType: string
-  blob: Blob
+  // blob null kalau provider cuma kasih URL & fetch-nya diblok CORS -> simpan tautan saja
+  blob?: Blob
+  remoteUrl?: string
   width?: number
   height?: number
   meta?: string
